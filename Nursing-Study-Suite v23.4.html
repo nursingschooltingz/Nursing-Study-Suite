@@ -15,6 +15,13 @@
      The print preview (about:blank window or srcdoc frame) inherits this policy and uses only its own inline style block and system fonts. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; script-src 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net blob:; img-src 'none'; media-src 'none'; worker-src blob:; frame-src 'self' blob:; connect-src 'self' blob: data: https://generativelanguage.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://*.workers.dev http://localhost:* http://127.0.0.1:*; style-src 'unsafe-inline'; font-src 'none'">
 <title>P-LATE Study Suite</title>
+<!-- v23.4 (2026-11-28): NCLEX Pro Vault v2 E2E Crypto Sync Upgrade (nclexProVaultSession, nclexProSyncToCloud,
+     nclexProSyncFlashcardsToCloud, nclexProPullWeakTagPrescription) — validates /api/meta (kdfVersion=2,
+     iterations in [200000, 2000000], distinct >=16-byte salts), applies domain-separated PBKDF2-SHA256 salts
+     ('nclex-auth-v2:' / 'nclex-enc-v2:'), binds endpoint-specific AES-GCM AAD ('nclex-v2:<blobKey>') across
+     progress:v2 / ai_bank:v1 / ai_flashcards:v1, gzip-compresses uploads and decompresses 0x1f 0x8b sync blobs,
+     guards expectedRev to non-negative integers, and sends encVer: 2 on PUTs. All 13 frozen prompt constants
+     in prompt-baseline.json unchanged. -->
 <!-- v23.3 (2026-11-24): Ordering Answer Normalizer, Validator & NCLEX Pro Sync Fix (ngCanonicalOrderingAnswers,
      ngOrderingAnswers, nclexProConvertWorksheet) — recognizes sequential 1..n ordinal-prefixed arrow sequences
      ("1. Step A -> 2. Step B -> ...") and full-sentence trailing periods while keeping v17.15 rejection of
@@ -8541,7 +8548,7 @@ async function ankiSha256(text){
   try{const bytes=new TextEncoder().encode(String(text));const digest=await globalThis.crypto.subtle.digest('SHA-256',bytes);return Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');}catch{return null;}
 }
 // v16.3: one runtime release value keeps the visible footer and private evidence aligned.
-function suiteVersion(){return '23.3';}
+function suiteVersion(){return '23.4';}
 function ankiSourceAuditLabel(run,current=true){
   if(!run)return 'No source check prepared';
   const labels={prepared:'Prepared — no AI check yet',running:'Checking source',complete:'Completed — review findings and target records',partial:'Partial — review unresolved records and retry',failed:'Failed — check incomplete',cancelled:'Cancelled — check incomplete',interrupted:'Interrupted — check incomplete'};
@@ -19869,6 +19876,9 @@ function nclexProNormalizeTombstoneMap(tsMapRaw,legacyIdsRaw,fallbackTs){
   }
   return out;
 }
+// v23.4: NCLEX Pro vault v2 requires kdfVersion=2, bounded iterations [200000, 2000000], distinct >=16-byte salts with domain separation
+// ('nclex-auth-v2:' / 'nclex-enc-v2:'), endpoint-bound AES-GCM AAD ('nclex-v2:<blobKey>'), and gzip-compressed sync blobs; v1 raw-salt
+// no-AAD uncompressed sessions fail auth/decryption against the v2 vault.
 async function nclexProVaultSession(rawUrl,passphrase,onStatus){
   const pass=String(passphrase||'');
   if(!pass)throw new Error('Enter your NCLEX Pro vault passphrase in Study Settings first.');
@@ -19880,29 +19890,60 @@ async function nclexProVaultSession(rawUrl,passphrase,onStatus){
   const metaRes=await nclexProFetch(base+'/api/meta',{cache:'no-store'},base);
   if(!metaRes.ok)throw new Error('Could not reach NCLEX Pro vault ('+metaRes.status+').');
   const meta=await metaRes.json();
-  if(!meta.configured)throw new Error('NCLEX Pro vault is not configured.');
-  const iter=meta.iterations||310000;
-  const cacheKey=[base,meta.authSalt||'',meta.encSalt||'',iter,pass].join('|');
+  if(!meta||!meta.configured)throw new Error('NCLEX Pro vault is not configured.');
+  if(Number(meta.kdfVersion)!==2)throw new Error('NCLEX Pro vault requires kdfVersion=2.');
+  const iter=Number(meta.iterations);
+  if(!Number.isInteger(iter)||iter<200000||iter>2000000)throw new Error('Invalid vault KDF iterations.');
+  const authSaltB64=typeof meta.authSalt==='string'?meta.authSalt:'';
+  const encSaltB64=typeof meta.encSalt==='string'?meta.encSalt:'';
+  const authSaltRaw=nclexProB64ToBytes(authSaltB64);
+  const encSaltRaw=nclexProB64ToBytes(encSaltB64);
+  if(authSaltRaw.length<16||encSaltRaw.length<16)throw new Error('Invalid vault salt length.');
+  if(authSaltRaw.length===encSaltRaw.length&&authSaltRaw.every((v,i)=>v===encSaltRaw[i]))throw new Error('authSalt and encSalt must be distinct.');
+
+  const enc=new TextEncoder();
+  const concat=(a,b)=>{const o=new Uint8Array(a.length+b.length);o.set(a,0);o.set(b,a.length);return o;};
+  const cacheKey=[base,2,authSaltB64,encSaltB64,iter,pass].join('|');
   let derived=_nclexProVaultKeyCache.get(cacheKey);
   if(!derived){
-    onStatus?.('Deriving AES-256-GCM key…');
-    const baseKey=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveBits','deriveKey']);
-    const authBits=await crypto.subtle.deriveBits({name:'PBKDF2',salt:nclexProB64ToBytes(meta.authSalt),iterations:iter,hash:'SHA-256'},baseKey,256);
-    const token=nclexProBytesToB64(new Uint8Array(authBits));
-    const aesKey=await crypto.subtle.deriveKey({name:'PBKDF2',salt:nclexProB64ToBytes(meta.encSalt),iterations:iter,hash:'SHA-256'},baseKey,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
-    derived={token,aesKey};
+    onStatus?.('Deriving AES-256-GCM key (PBKDF2 v2)…');
+    const authSalt=concat(enc.encode('nclex-auth-v2:'),authSaltRaw);
+    const encSalt=concat(enc.encode('nclex-enc-v2:'),encSaltRaw);
+    const baseKey=await crypto.subtle.importKey('raw',enc.encode(pass),'PBKDF2',false,['deriveBits','deriveKey']);
+    const [authBits,aesKey]=await Promise.all([
+      crypto.subtle.deriveBits({name:'PBKDF2',salt:authSalt,iterations:iter,hash:'SHA-256'},baseKey,256),
+      crypto.subtle.deriveKey({name:'PBKDF2',salt:encSalt,iterations:iter,hash:'SHA-256'},baseKey,{name:'AES-GCM',length:256},false,['encrypt','decrypt']),
+    ]);
+    derived={token:nclexProBytesToB64(new Uint8Array(authBits)),aesKey};
     if(_nclexProVaultKeyCache.size>=4)_nclexProVaultKeyCache.clear();
     _nclexProVaultKeyCache.set(cacheKey,derived);
   }
-  const decryptRec=async(rec)=>{
+  const decryptRec=async(rec,blobKey)=>{
     if(!rec||!rec.payload)return null;
+    if(!blobKey||typeof blobKey!=='string')throw new Error('Missing vault blob key.');
     const raw=nclexProB64ToBytes(rec.payload);
-    const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12)},derived.aesKey,raw.slice(12));
-    return JSON.parse(new TextDecoder().decode(plain));
+    if(raw.byteLength<28)throw new Error('Encrypted payload truncated.');
+    const aad=enc.encode('nclex-v2:'+blobKey);
+    const plainBuf=await crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12),additionalData:aad},derived.aesKey,raw.slice(12));
+    const u8=new Uint8Array(plainBuf);
+    if(u8.length>=2&&u8[0]===0x1f&&u8[1]===0x8b){
+      if(typeof DecompressionStream==='undefined')throw new Error('Browser does not support gzip decompression required for NCLEX Pro v2 vault.');
+      const ds=new DecompressionStream('gzip');
+      const text=await new Response(new Blob([u8]).stream().pipeThrough(ds)).text();
+      return JSON.parse(text);
+    }
+    return JSON.parse(new TextDecoder('utf-8').decode(u8));
   };
-  const encryptJson=async(obj)=>{
+  const encryptJson=async(obj,blobKey)=>{
+    if(!blobKey||typeof blobKey!=='string')throw new Error('Missing vault blob key.');
+    let body=enc.encode(JSON.stringify(obj));
+    if(typeof CompressionStream!=='undefined'){
+      const cs=new CompressionStream('gzip');
+      body=new Uint8Array(await new Response(new Blob([body]).stream().pipeThrough(cs)).arrayBuffer());
+    }
     const iv=crypto.getRandomValues(new Uint8Array(12));
-    const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},derived.aesKey,new TextEncoder().encode(JSON.stringify(obj)));
+    const aad=enc.encode('nclex-v2:'+blobKey);
+    const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad},derived.aesKey,body);
     const combined=new Uint8Array(12+ct.byteLength);
     combined.set(iv,0);combined.set(new Uint8Array(ct),12);
     return nclexProBytesToB64(combined);
@@ -19928,8 +19969,9 @@ async function nclexProSyncToCloud(payload,{url=NCLEX_PRO_DEFAULT_URL,passphrase
       if(getRes.status===401){nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');}
       if(!getRes.ok)throw new Error('Failed to read AI bank ('+getRes.status+').');
       const remoteRec=await getRes.json();
-      const expectedRev=typeof remoteRec?.rev==='number'?remoteRec.rev:0;
-      const existing=(await session.decryptRec(remoteRec))||{version:'1.0',sets:[],items:[],deletedSetIds:[],deletedCaseIds:[],deletedSetAt:{},deletedCaseAt:{}};
+      // v23.4: guard expectedRev to non-negative integers and pass endpoint-bound v2 blobKey ('ai_bank:v1') AAD + encVer: 2.
+      const expectedRev=Number.isInteger(remoteRec?.rev)&&remoteRec.rev>=0?remoteRec.rev:0;
+      const existing=(await session.decryptRec(remoteRec,'ai_bank:v1'))||{version:'1.0',sets:[],items:[],deletedSetIds:[],deletedCaseIds:[],deletedSetAt:{},deletedCaseAt:{}};
 
       const delSetAt=nclexProNormalizeTombstoneMap(existing.deletedSetAt,existing.deletedSetIds,existing.updatedAt);
       const delCsAt=nclexProNormalizeTombstoneMap(existing.deletedCaseAt,existing.deletedCaseIds,existing.updatedAt);
@@ -19959,11 +20001,11 @@ async function nclexProSyncToCloud(payload,{url=NCLEX_PRO_DEFAULT_URL,passphrase
       const merged={version:'1.0',updatedAt:nowIso,deletedSetIds:Object.keys(delSetAt),deletedCaseIds:Object.keys(delCsAt),deletedSetAt:delSetAt,deletedCaseAt:delCsAt,sets:[...setMap.values()],items:[...itemMap.values()]};
 
       onStatus?.('Encrypting & uploading '+items.length+' question(s)…');
-      const encPayload=await session.encryptJson(merged);
+      const encPayload=await session.encryptJson(merged,'ai_bank:v1');
       const putRes=await nclexProFetch(session.base+'/api/ai-bank',{
         method:'PUT',
         headers:{'Content-Type':'application/json','X-Vault-Token':session.token},
-        body:JSON.stringify({payload:encPayload,itemCount:merged.items.length,expectedRev}),
+        body:JSON.stringify({payload:encPayload,itemCount:merged.items.length,expectedRev,encVer:2}),
       },session.base);
       if(putRes.status===409&&attempt<2)continue;
       if(!putRes.ok)throw new Error('Upload failed ('+putRes.status+').');
@@ -19991,8 +20033,9 @@ async function nclexProSyncFlashcardsToCloud(payload,{url=NCLEX_PRO_DEFAULT_URL,
       if(getRes.status===401){nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');}
       if(!getRes.ok)throw new Error('Failed to read AI flashcards ('+getRes.status+').');
       const remoteRec=await getRes.json();
-      const expectedRev=typeof remoteRec?.rev==='number'?remoteRec.rev:0;
-      const existing=(await session.decryptRec(remoteRec))||{version:'1.0',decks:[],cards:[],deletedDeckIds:[],deletedDeckAt:{}};
+      // v23.4: guard expectedRev to non-negative integers and pass endpoint-bound v2 blobKey ('ai_flashcards:v1') AAD + encVer: 2.
+      const expectedRev=Number.isInteger(remoteRec?.rev)&&remoteRec.rev>=0?remoteRec.rev:0;
+      const existing=(await session.decryptRec(remoteRec,'ai_flashcards:v1'))||{version:'1.0',decks:[],cards:[],deletedDeckIds:[],deletedDeckAt:{}};
 
       const delDeckAt=nclexProNormalizeTombstoneMap(existing.deletedDeckAt,existing.deletedDeckIds,existing.updatedAt);
       for(const did of pushedDeckIds)delete delDeckAt[did];
@@ -20020,11 +20063,11 @@ async function nclexProSyncFlashcardsToCloud(payload,{url=NCLEX_PRO_DEFAULT_URL,
       const merged={version:'1.0',kind:'flashcards',updatedAt:nowIso,deletedDeckIds:Object.keys(delDeckAt),deletedDeckAt:delDeckAt,decks:[...deckMap.values()],cards:[...cardMap.values()]};
 
       onStatus?.('Encrypting & uploading '+cards.length+' flashcard(s)…');
-      const encPayload=await session.encryptJson(merged);
+      const encPayload=await session.encryptJson(merged,'ai_flashcards:v1');
       const putRes=await nclexProFetch(session.base+'/api/ai-flashcards',{
         method:'PUT',
         headers:{'Content-Type':'application/json','X-Vault-Token':session.token},
-        body:JSON.stringify({payload:encPayload,cardCount:merged.cards.length,deckCount:merged.decks.length,expectedRev}),
+        body:JSON.stringify({payload:encPayload,cardCount:merged.cards.length,deckCount:merged.decks.length,expectedRev,encVer:2}),
       },session.base);
       if(putRes.status===409&&attempt<2)continue;
       if(!putRes.ok)throw new Error('Flashcard upload failed ('+putRes.status+').');
@@ -20432,11 +20475,12 @@ async function nclexProPullWeakTagPrescription({url=NCLEX_PRO_DEFAULT_URL,passph
     ]);
     if(progRes.status===401){nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');}
     if(!progRes.ok)throw new Error('Failed to read NCLEX Pro progress ('+progRes.status+').');
+    // v23.4: pass endpoint-bound v2 blobKey AAD for each vault record so cross-endpoint ciphertext swaps fail authentication.
     const progRec=await progRes.json();
-    const progress=await session.decryptRec(progRec);
+    const progress=await session.decryptRec(progRec,'progress:v2');
     if(!progress)throw new Error('No study progress stored in NCLEX Pro cloud vault yet.');
-    const aiBank=(aiRes&&aiRes.ok)?await session.decryptRec(await aiRes.json()).catch(()=>null):null;
-    const aiFlashcards=(fcRes&&fcRes.ok)?await session.decryptRec(await fcRes.json()).catch(()=>null):null;
+    const aiBank=(aiRes&&aiRes.ok)?await session.decryptRec(await aiRes.json(),'ai_bank:v1').catch(()=>null):null;
+    const aiFlashcards=(fcRes&&fcRes.ok)?await session.decryptRec(await fcRes.json(),'ai_flashcards:v1').catch(()=>null):null;
     const analyzed=nclexProAnalyzeWeakTagPrescription(progress,{aiBank,aiFlashcards,kb});
     // v22.6: retain raw decrypted payloads non-enumerably so switching active KBs re-analyzes against the full cloud snapshot without re-fetching.
     Object.defineProperty(analyzed,'_rawPull',{value:{progress,aiBank,aiFlashcards},enumerable:false,configurable:true});

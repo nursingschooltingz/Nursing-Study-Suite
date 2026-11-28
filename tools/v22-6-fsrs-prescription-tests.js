@@ -48,6 +48,9 @@ module.exports = async function runV226FsrsPrescriptionTests(S, t) {
     clearTimeout: noop,
     TextEncoder,
     TextDecoder,
+    CompressionStream,
+    DecompressionStream,
+    Response,
     URL,
     Blob,
     Uint8Array,
@@ -201,32 +204,39 @@ module.exports = async function runV226FsrsPrescriptionTests(S, t) {
     analyzedRaw.weakBuckets.includes('Treat') &&
     analyzedRaw.weakTraps.includes('PriorityFirst'));
 
-  // 4. E2E Encrypted Cloud Pull (nclexProPullWeakTagPrescription) + Passphrase Redaction + Origin Allowlist
+  // 4. E2E Encrypted Cloud Pull (nclexProPullWeakTagPrescription — Vault v2) + Passphrase Redaction + Origin Allowlist
   const secretPass = 'NurseBridgeSecret#2026';
   const authSalt = webcrypto.getRandomValues(new Uint8Array(16));
   const encSalt = webcrypto.getRandomValues(new Uint8Array(16));
-  const iterations = 1000; // fast test iterations via meta.iterations
-  const baseKey = await webcrypto.subtle.importKey('raw', new TextEncoder().encode(secretPass), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
-  const expectedTokenBits = await webcrypto.subtle.deriveBits({ name: 'PBKDF2', salt: authSalt, iterations, hash: 'SHA-256' }, baseKey, 256);
+  const iterations = 200000;
+  const enc = new TextEncoder();
+  const concatBytes = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; };
+  const baseKey = await webcrypto.subtle.importKey('raw', enc.encode(secretPass), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+  const expectedTokenBits = await webcrypto.subtle.deriveBits({ name: 'PBKDF2', salt: concatBytes(enc.encode('nclex-auth-v2:'), authSalt), iterations, hash: 'SHA-256' }, baseKey, 256);
   const expectedToken = Buffer.from(expectedTokenBits).toString('base64');
-  const aesKey = await webcrypto.subtle.deriveKey({ name: 'PBKDF2', salt: encSalt, iterations, hash: 'SHA-256' }, baseKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const aesKey = await webcrypto.subtle.deriveKey({ name: 'PBKDF2', salt: concatBytes(enc.encode('nclex-enc-v2:'), encSalt), iterations, hash: 'SHA-256' }, baseKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
 
-  const encryptJson = async obj => {
+  const encryptJsonV2 = async (obj, blobKey, gzip = true) => {
+    let body = enc.encode(JSON.stringify(obj));
+    if (gzip) {
+      const cs = new CompressionStream('gzip');
+      body = new Uint8Array(await new Response(new Blob([body]).stream().pipeThrough(cs)).arrayBuffer());
+    }
     const iv = webcrypto.getRandomValues(new Uint8Array(12));
-    const ct = await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, new TextEncoder().encode(JSON.stringify(obj)));
+    const ct = await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode('nclex-v2:' + blobKey) }, aesKey, body);
     const combined = new Uint8Array(12 + ct.byteLength);
     combined.set(iv, 0);
     combined.set(new Uint8Array(ct), 12);
     return Buffer.from(combined).toString('base64');
   };
-  const encProg = await encryptJson(rawProgressV2);
-  const encAi = await encryptJson(mockAiBank);
-  const encFc = await encryptJson(mockAiFlashcards);
+  const encProg = await encryptJsonV2(rawProgressV2, 'progress:v2', true);
+  const encAi = await encryptJsonV2(mockAiBank, 'ai_bank:v1', true);
+  const encFc = await encryptJsonV2(mockAiFlashcards, 'ai_flashcards:v1', false);
 
   let seenTokens = [];
   mockFetch = async (url, opts = {}) => {
     if (url.endsWith('/api/meta')) {
-      return { ok: true, status: 200, json: async () => ({ configured: true, iterations, authSalt: Buffer.from(authSalt).toString('base64'), encSalt: Buffer.from(encSalt).toString('base64') }) };
+      return { ok: true, status: 200, json: async () => ({ configured: true, kdfVersion: 2, iterations, authSalt: Buffer.from(authSalt).toString('base64'), encSalt: Buffer.from(encSalt).toString('base64') }) };
     }
     const tok = opts.headers && opts.headers['X-Vault-Token'];
     seenTokens.push(tok);
@@ -239,13 +249,28 @@ module.exports = async function runV226FsrsPrescriptionTests(S, t) {
 
   const testVaultUrl = 'https://vault.example.test';
   const pulledRx = await ctx.nclexProPullWeakTagPrescription({ url: testVaultUrl, passphrase: secretPass, kb: syntheticKb });
-  t('v22.6 (Cloud pull E2E): nclexProPullWeakTagPrescription derives PBKDF2 token + AES-256-GCM key, decrypts /api/progress + /api/ai-bank + /api/ai-flashcards, and returns KB-matched prescription',
+  t('v22.6 (Cloud pull E2E): nclexProPullWeakTagPrescription derives v2 PBKDF2 token + AES-256-GCM key, decrypts gzip/plain /api/progress + /api/ai-bank + /api/ai-flashcards with endpoint AAD, and returns KB-matched prescription',
     seenTokens.length === 3 &&
     seenTokens.every(tk => tk === expectedToken) &&
     pulledRx.matchedConditionIds.includes('cond-siadh') &&
     pulledRx.matchedConditionIds.includes('cond-dka') &&
     pulledRx.matchedLeechFactIds.includes('fact-102') &&
     pulledRx.matchedLeechFactIds.includes('fact-301'));
+
+  // 4b. v23.4: Cross-endpoint AAD swap (serving ai_bank:v1 ciphertext on /api/progress) must fail authentication
+  let swapFailed = false;
+  mockFetch = async (url) => {
+    if (url.endsWith('/api/meta')) {
+      return { ok: true, status: 200, json: async () => ({ configured: true, kdfVersion: 2, iterations, authSalt: Buffer.from(authSalt).toString('base64'), encSalt: Buffer.from(encSalt).toString('base64') }) };
+    }
+    if (url.endsWith('/api/progress')) return { ok: true, status: 200, json: async () => ({ payload: encAi }) };
+    return { ok: true, status: 200, json: async () => ({ payload: null }) };
+  };
+  try {
+    await ctx.nclexProPullWeakTagPrescription({ url: testVaultUrl, passphrase: secretPass, kb: syntheticKb });
+  } catch { swapFailed = true; }
+  t('v23.4 (Cloud pull AAD binding): nclexProPullWeakTagPrescription rejects cross-endpoint ciphertext swapped from /api/ai-bank onto /api/progress',
+    swapFailed === true);
 
   let blockedOriginErr = '';
   try {

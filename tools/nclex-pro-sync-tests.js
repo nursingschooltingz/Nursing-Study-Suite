@@ -22,15 +22,15 @@ module.exports = async function runNclexProSyncTests(S, t) {
       removeItem: k => { lsMap.delete(String(k)); },
     };
     const fn = new Function(
-      'fetch', 'crypto', 'TextEncoder', 'TextDecoder', 'URL', 'atob', 'btoa', 'Uint8Array', 'localStorage',
-      ngSrc + '\n' + ngLabelsSrc + '\n' + helperSrc + '\nreturn { NCLEX_PRO_DEFAULT_URL, nclexProNormalizeUrl, nclexProLoadUrl, nclexProSaveUrl, nclexProClearVaultKeyCache, nclexProConvertWorksheet, nclexProConvertCaseStudy, nclexProConvertCasePacket, nclexProConvertAnkiDeck, nclexProBuildExportJson, nclexProFetch, nclexProSyncToCloud, nclexProSyncFlashcardsToCloud };'
+      'fetch', 'crypto', 'TextEncoder', 'TextDecoder', 'URL', 'atob', 'btoa', 'Uint8Array', 'localStorage', 'Blob', 'Response', 'CompressionStream', 'DecompressionStream',
+      ngSrc + '\n' + ngLabelsSrc + '\n' + helperSrc + '\nreturn { NCLEX_PRO_DEFAULT_URL, nclexProNormalizeUrl, nclexProLoadUrl, nclexProSaveUrl, nclexProClearVaultKeyCache, nclexProVaultSession, nclexProConvertWorksheet, nclexProConvertCaseStudy, nclexProConvertCasePacket, nclexProConvertAnkiDeck, nclexProBuildExportJson, nclexProFetch, nclexProSyncToCloud, nclexProSyncFlashcardsToCloud };'
     );
     return fn(
       mockFetch || (() => { throw new Error('unexpected fetch'); }),
       webcrypto, TextEncoder, TextDecoder, URL,
       s => Buffer.from(s, 'base64').toString('binary'),
       s => Buffer.from(s, 'binary').toString('base64'),
-      Uint8Array, mockStorage
+      Uint8Array, mockStorage, Blob, Response, CompressionStream, DecompressionStream
     );
   };
 
@@ -130,19 +130,25 @@ module.exports = async function runNclexProSyncTests(S, t) {
     blockedOrigin && blockedHttp && blockedCreds && blockedMismatch &&
     /Configure your NCLEX Pro Vault URL/i.test(missingUrlErr));
 
-  // 4. End-to-end E2E-encrypted sync roundtrip + HTTP 409 Conflict merge-retry + expectedRev + redirect:'error'
+  // 4. End-to-end E2E-encrypted v2 sync roundtrip + HTTP 409 Conflict merge-retry + expectedRev + encVer:2 + redirect:'error'
   let storedPayload = null;
   let remoteRev = 1;
   let putCalls = 0;
   let sawRedirectError = false;
   let sawExpectedRev = [];
-  const authSalt = Buffer.from('0123456789abcdef').toString('base64');
-  const encSalt = Buffer.from('fedcba9876543210').toString('base64');
+  let sawEncVer = [];
+  let sawToken = '';
+  const authSaltRaw = Buffer.from('0123456789abcdef');
+  const encSaltRaw = Buffer.from('fedcba9876543210');
+  const authSalt = authSaltRaw.toString('base64');
+  const encSalt = encSaltRaw.toString('base64');
+  const v2Iterations = 200000;
   const mockEnv = loadEnv(async (url, opts = {}) => {
     if (opts.redirect === 'error') sawRedirectError = true;
     if (url.endsWith('/api/meta')) {
-      return { ok: true, status: 200, json: async () => ({ configured: true, iterations: 1000, authSalt, encSalt }) };
+      return { ok: true, status: 200, json: async () => ({ configured: true, kdfVersion: 2, iterations: v2Iterations, authSalt, encSalt }) };
     }
+    if (opts.headers && opts.headers['X-Vault-Token']) sawToken = opts.headers['X-Vault-Token'];
     if (url.endsWith('/api/ai-bank') && (!opts.method || opts.method === 'GET')) {
       return { ok: true, status: 200, json: async () => storedPayload ? { rev: remoteRev, payload: storedPayload } : { empty: true, rev: 0, payload: null } };
     }
@@ -150,6 +156,7 @@ module.exports = async function runNclexProSyncTests(S, t) {
       putCalls++;
       const b = JSON.parse(opts.body);
       sawExpectedRev.push(b.expectedRev);
+      sawEncVer.push(b.encVer);
       if (putCalls === 1) {
         // Simulate concurrent writer bumping rev before our first PUT lands
         remoteRev = 2;
@@ -162,10 +169,26 @@ module.exports = async function runNclexProSyncTests(S, t) {
     return { ok: false, status: 404, json: async () => ({}) };
   });
   const syncRes = await mockEnv.nclexProSyncToCloud(csOut, { url: testVaultUrl, passphrase: 'SecretTestPhrase!99' });
-  t('nclexProSyncToCloud E2E-encrypts with AES-256-GCM, sends expectedRev + redirect:error, and auto-recovers from HTTP 409 Conflict',
+  // Independently verify v2 domain-separated PBKDF2 token, AES-GCM endpoint-bound AAD, and gzipped plaintext
+  const enc = new TextEncoder();
+  const v2Concat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; };
+  const baseKeyV2 = await webcrypto.subtle.importKey('raw', enc.encode('SecretTestPhrase!99'), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+  const expectedAuthBits = await webcrypto.subtle.deriveBits({ name: 'PBKDF2', salt: v2Concat(enc.encode('nclex-auth-v2:'), authSaltRaw), iterations: v2Iterations, hash: 'SHA-256' }, baseKeyV2, 256);
+  const expectedAuthToken = Buffer.from(expectedAuthBits).toString('base64');
+  const expectedAesKey = await webcrypto.subtle.deriveKey({ name: 'PBKDF2', salt: v2Concat(enc.encode('nclex-enc-v2:'), encSaltRaw), iterations: v2Iterations, hash: 'SHA-256' }, baseKeyV2, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const rawStored = new Uint8Array(Buffer.from(storedPayload, 'base64'));
+  const plainBuf = await webcrypto.subtle.decrypt({ name: 'AES-GCM', iv: rawStored.slice(0, 12), additionalData: enc.encode('nclex-v2:ai_bank:v1') }, expectedAesKey, rawStored.slice(12));
+  const plainU8 = new Uint8Array(plainBuf);
+  const isGzipped = plainU8.length >= 2 && plainU8[0] === 0x1f && plainU8[1] === 0x8b;
+  const unzippedText = await new Response(new Blob([plainU8]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+  const unzippedObj = JSON.parse(unzippedText);
+  t('nclexProSyncToCloud E2E-encrypts with v2 PBKDF2 + AES-256-GCM AAD + gzip, sends expectedRev + encVer:2 + redirect:error, and auto-recovers from HTTP 409 Conflict',
     syncRes.ok === true && syncRes.syncedCount === 4 && syncRes.totalAiCount === 4 &&
     putCalls === 2 && sawRedirectError &&
     sawExpectedRev[0] === 0 && sawExpectedRev[1] === 0 &&
+    sawEncVer[0] === 2 && sawEncVer[1] === 2 &&
+    sawToken === expectedAuthToken &&
+    isGzipped && Array.isArray(unzippedObj.items) && unzippedObj.items.length === 4 &&
     typeof storedPayload === 'string' && !storedPayload.includes('furosemide') && !storedPayload.includes('Pulmonary edema'));
 
   // 5. Fail-closed NGN & Ordering converters report skipped count instead of fabricating index-0 / identity answers
@@ -225,4 +248,87 @@ module.exports = async function runNclexProSyncTests(S, t) {
     !scrubbedErr.includes(trickyPass) && !scrubbedErr.includes(encodeURIComponent(trickyPass)) && scrubbedErr.includes('[redacted]') &&
     S.includes("sessionStorage.getItem('suite_nclex_pass')") &&
     !S.includes("localStorage.setItem('suite_nclex_pass'"));
+
+  // 7. v23.4: /api/meta strict v2 validation (kdfVersion=2, iterations in [200000, 2000000], >=16-byte distinct salts)
+  const expectMetaFail = async (metaObj, re) => {
+    const e = loadEnv(async () => ({ ok: true, status: 200, json: async () => metaObj }));
+    try {
+      await e.nclexProVaultSession(testVaultUrl, 'SecretTestPhrase!99');
+      return false;
+    } catch (err) {
+      return re.test(err && err.message ? err.message : String(err));
+    }
+  };
+  const shortSalt = Buffer.from('0123456789abcde').toString('base64'); // 15 bytes
+  const badMetaResults = await Promise.all([
+    expectMetaFail({ configured: true, iterations: 200000, authSalt, encSalt }, /kdfVersion=2/i),
+    expectMetaFail({ configured: true, kdfVersion: 1, iterations: 200000, authSalt, encSalt }, /kdfVersion=2/i),
+    expectMetaFail({ configured: true, kdfVersion: 2, iterations: 199999, authSalt, encSalt }, /KDF iterations/i),
+    expectMetaFail({ configured: true, kdfVersion: 2, iterations: 2000001, authSalt, encSalt }, /KDF iterations/i),
+    expectMetaFail({ configured: true, kdfVersion: 2, iterations: 200000.5, authSalt, encSalt }, /KDF iterations/i),
+    expectMetaFail({ configured: true, kdfVersion: 2, iterations: 200000, authSalt: shortSalt, encSalt }, /salt length/i),
+    expectMetaFail({ configured: true, kdfVersion: 2, iterations: 200000, authSalt, encSalt: authSalt }, /distinct/i),
+  ]);
+  t('v23.4: nclexProVaultSession enforces kdfVersion=2, integer iterations in [200000, 2000000], and distinct >=16-byte salts',
+    badMetaResults.every(Boolean));
+
+  // 8. v23.4: domain-separated PBKDF2, endpoint-bound AES-GCM AAD rejection, gzip + plain UTF-8 compatibility, & truncated payload rejection
+  const sess = await mockEnv.nclexProVaultSession(testVaultUrl, 'SecretTestPhrase!99');
+  const v1RawAuthBits = await webcrypto.subtle.deriveBits({ name: 'PBKDF2', salt: authSaltRaw, iterations: v2Iterations, hash: 'SHA-256' }, baseKeyV2, 256);
+  const v1RawToken = Buffer.from(v1RawAuthBits).toString('base64');
+  const encBank = await sess.encryptJson({ tag: 'bank', n: 42 }, 'ai_bank:v1');
+  const decBank = await sess.decryptRec({ payload: encBank }, 'ai_bank:v1');
+  let aadSwapBlocked = false, truncatedBlocked = false, missingKeyBlocked = false;
+  try { await sess.decryptRec({ payload: encBank }, 'ai_flashcards:v1'); } catch { aadSwapBlocked = true; }
+  try { await sess.decryptRec({ payload: Buffer.alloc(27).toString('base64') }, 'ai_bank:v1'); } catch (e) { truncatedBlocked = /truncated/i.test(e.message); }
+  try { await sess.encryptJson({ a: 1 }); } catch (e) { missingKeyBlocked = /blob key/i.test(e.message); }
+  // Also verify uncompressed plain UTF-8 JSON with v2 AAD decrypts cleanly
+  const plainIv = webcrypto.getRandomValues(new Uint8Array(12));
+  const plainCt = await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv: plainIv, additionalData: enc.encode('nclex-v2:progress:v2') }, expectedAesKey, enc.encode(JSON.stringify({ plain: true, rev: 7 })));
+  const plainCombined = new Uint8Array(12 + plainCt.byteLength);
+  plainCombined.set(plainIv, 0); plainCombined.set(new Uint8Array(plainCt), 12);
+  const decPlain = await sess.decryptRec({ payload: Buffer.from(plainCombined).toString('base64') }, 'progress:v2');
+  t('v23.4: nclexProVaultSession separates v2 PBKDF2 domain salts, rejects cross-endpoint AAD swaps & truncated payloads, and decrypts both gzipped and plain v2 blobs',
+    sess.token === expectedAuthToken && sess.token !== v1RawToken &&
+    decBank && decBank.tag === 'bank' && decBank.n === 42 &&
+    aadSwapBlocked && truncatedBlocked && missingKeyBlocked &&
+    decPlain && decPlain.plain === true && decPlain.rev === 7);
+
+  // 9. v23.4: nclexProSyncFlashcardsToCloud merges existing gzipped v2 remote deck, guards non-negative integer expectedRev, and sends encVer:2
+  const existingFcPayload = await sess.encryptJson({
+    version: '1.0', kind: 'flashcards', updatedAt: '2026-11-28T00:00:00.000Z',
+    decks: [{ deckId: 'deck-old', name: 'Existing Deck', cardCount: 1, count: 1 }],
+    cards: [{ cardId: 'card-old-1', deckId: 'deck-old', front: 'Old Q', back: 'Old A' }],
+    deletedDeckIds: [], deletedDeckAt: {},
+  }, 'ai_flashcards:v1');
+  let fcPutBody = null;
+  let fcBadRevPutBody = null;
+  let fcGetCount = 0;
+  const fcEnv = loadEnv(async (url, opts = {}) => {
+    if (url.endsWith('/api/meta')) return { ok: true, status: 200, json: async () => ({ configured: true, kdfVersion: 2, iterations: v2Iterations, authSalt, encSalt }) };
+    if (url.endsWith('/api/ai-flashcards') && (!opts.method || opts.method === 'GET')) {
+      fcGetCount++;
+      if (fcGetCount === 1) return { ok: true, status: 200, json: async () => ({ rev: 3, payload: existingFcPayload }) };
+      return { ok: true, status: 200, json: async () => ({ rev: -5, payload: null }) };
+    }
+    if (url.endsWith('/api/ai-flashcards') && opts.method === 'PUT') {
+      const parsed = JSON.parse(opts.body);
+      if (fcGetCount === 1) fcPutBody = parsed;
+      else fcBadRevPutBody = parsed;
+      return { ok: true, status: 200, json: async () => ({ ok: true, rev: parsed.expectedRev + 1 }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  });
+  const fcPayload = {
+    deck: { deckId: 'deck-new', name: 'New Deck', cardCount: 1 },
+    cards: [{ cardId: 'card-new-1', deckId: 'deck-new', front: 'New Q', back: 'New A' }],
+  };
+  const fcRes1 = await fcEnv.nclexProSyncFlashcardsToCloud(fcPayload, { url: testVaultUrl, passphrase: 'SecretTestPhrase!99' });
+  const fcRes2 = await fcEnv.nclexProSyncFlashcardsToCloud(fcPayload, { url: testVaultUrl, passphrase: 'SecretTestPhrase!99' });
+  const decMergedFc = await sess.decryptRec({ payload: fcPutBody && fcPutBody.payload }, 'ai_flashcards:v1');
+  t('v23.4: nclexProSyncFlashcardsToCloud decrypts & merges v2 gzipped ai_flashcards:v1, sends encVer:2, and clamps invalid negative rev to expectedRev=0',
+    fcRes1.ok === true && fcRes1.totalCardCount === 2 && fcRes1.totalDeckCount === 2 &&
+    fcPutBody && fcPutBody.expectedRev === 3 && fcPutBody.encVer === 2 &&
+    decMergedFc && decMergedFc.cards.length === 2 && decMergedFc.decks.length === 2 &&
+    fcRes2.ok === true && fcBadRevPutBody && fcBadRevPutBody.expectedRev === 0 && fcBadRevPutBody.encVer === 2);
 };

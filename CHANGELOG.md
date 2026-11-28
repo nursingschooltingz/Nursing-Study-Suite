@@ -9,6 +9,22 @@ Releases use the unified verifier for Babel parsing, regression assertions, prom
 
 ---
 
+## [23.4] — 2026-11-28
+
+Upgrades **NCLEX Pro** E2E cloud sync and FSRS weak-tag pull to **NCLEX Pro Vault v2** (`kdfVersion = 2`, domain-separated PBKDF2-SHA256 salts, endpoint-bound AES-256-GCM AAD, gzip-compressed sync blobs, `encVer: 2`, and non-negative integer `expectedRev` guards). All 13 byte-frozen prompt constants in `prompt-baseline.json` are unchanged.
+
+### Changed & Hardened
+
+- **NCLEX Pro Vault v2 session (`nclexProVaultSession`).** Strictly validates `/api/meta` (`configured`, `kdfVersion === 2`, integer `iterations` in `[200000, 2000000]`, distinct `>= 16`-byte `authSalt` and `encSalt`), includes `kdfVersion` in the in-memory derived-key cache key, derives PBKDF2-SHA256 auth tokens and AES-256-GCM keys in parallel with domain-separated salt prefixes (`nclex-auth-v2:` and `nclex-enc-v2:`), binds endpoint-specific AES-GCM `additionalData` (`nclex-v2:<blobKey>`), rejects truncated ciphertexts (`< 28` bytes), auto-decompresses gzipped sync blobs (`0x1f 0x8b`) via `DecompressionStream('gzip')` while retaining uncompressed UTF-8 JSON compatibility, and gzip-compresses uploads via `CompressionStream('gzip')` when available.
+- **Endpoint-bound AAD, `encVer: 2`, and `expectedRev` guards (`nclexProSyncToCloud`, `nclexProSyncFlashcardsToCloud`, `nclexProPullWeakTagPrescription`).** Binds `/api/progress` (`progress:v2`), `/api/ai-bank` (`ai_bank:v1`), and `/api/ai-flashcards` (`ai_flashcards:v1`) across every encrypt/decrypt call, attaches `encVer: 2` to `/api/ai-bank` and `/api/ai-flashcards` `PUT` bodies, and clamps invalid/negative remote `rev` values to `expectedRev = 0`.
+
+### Verification
+
+- **4,251 passed · 0 failed** in `node verify-repo.js` (4 new live behavioral assertions across `tools/nclex-pro-sync-tests.js` and `tools/v22-6-fsrs-prescription-tests.js`, plus v2 vault fixture updates in `tools/v22-5-suite-and-sync-tests.js` and `CompressionStream` global declaration in `verify-repo.js`).
+- **Prompt bytes & CDN SRI pins.** All 13 frozen hashes in `prompt-baseline.json` pass unchanged; `Prompts.md` synced for `v23.4` across all 25 prompt constants and all 5 dynamic builders; all 7 pinned CDN `<script>` resources plus both `PDF_WORKER_URLS` copies verified via SHA-384 (`9/9`, `0` mismatches).
+
+---
+
 ## [23.3] — 2026-11-24
 
 Fixes false-positive **`Ordering answer must use every presented step exactly once`** validation failures in **05 · NCLEX Generator** when ordering keys use sequential `1..n` ordinal prefixes (`1. Step A -> 2. Step B -> ...`) or full-sentence trailing periods, and aligns **NCLEX Pro** worksheet sync ordering resolution with `ngOrderingAnswers`. All 13 byte-frozen prompt constants in `prompt-baseline.json` are unchanged.

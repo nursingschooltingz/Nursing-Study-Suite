@@ -48,6 +48,9 @@ module.exports = async function runV225SuiteAndSyncTests(S, t) {
     clearTimeout: noop,
     TextEncoder,
     TextDecoder,
+    CompressionStream,
+    DecompressionStream,
+    Response,
     URL,
     Blob,
     Uint8Array,
@@ -363,7 +366,7 @@ module.exports = async function runV225SuiteAndSyncTests(S, t) {
     const encSalt = Buffer.from('fedcba9876543210').toString('base64');
     mockFetch = async (url, opts = {}) => {
       if (url.endsWith('/api/meta')) {
-        return { ok: true, status: 200, json: async () => ({ configured: true, kdfIterations: 600000, authSalt, encSalt }) };
+        return { ok: true, status: 200, json: async () => ({ configured: true, kdfVersion: 2, iterations: 200000, authSalt, encSalt }) };
       }
       if (url.endsWith('/api/ai-flashcards') && (!opts.method || opts.method === 'GET')) {
         return { ok: true, status: 200, json: async () => ({ rev: 0, payload: null }) };
@@ -395,7 +398,7 @@ module.exports = async function runV225SuiteAndSyncTests(S, t) {
       deckPayload.cards[0].plateBucket === 'Treat' &&
       deckPayload.cards[0].trapAudit.includes('Hold digoxin') &&
       syncRes.ok === true && syncRes.syncedCount === 2 &&
-      Boolean(putBody && putBody.payload && !JSON.stringify(putBody).includes('digoxin')) &&
+      Boolean(putBody && putBody.payload && putBody.encVer === 2 && !JSON.stringify(putBody).includes('digoxin')) &&
       !scrubbedErr.includes('correct-horse-battery-staple'));
   }
 };
