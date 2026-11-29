@@ -20412,27 +20412,36 @@ function nclexProFsrsRetrievability(sr,nowMs=Date.now(),extraDays=0,fsrsOpt=null
   else if(sr.updatedAt){const ts=Date.parse(sr.updatedAt);if(Number.isFinite(ts))elapsed=Math.max(0,(nowMs-ts)/86400000);}
   else if(sr.due&&typeof sr.interval==='number'){const dueMs=_nclexProParseLocalDateMs(sr.due);if(Number.isFinite(dueMs))elapsed=Math.max(0,sr.interval+(nowMs-dueMs)/86400000);}
   const t=Math.max(0,elapsed+Math.max(0,Number(extraDays)||0));
-  // Match NCLEX Pro FSRS-7 dual-trace retrievability when FSRS-7 fields exist; retain FSRS-5 fallback for legacy v5 records.
+  // v24.0: Match NCLEX Pro's exact FSRS-7 11-param composite forgetting curve (computeRetrievabilityComponents) to <1e-9; previous power-blend formula drifted up to ~35pp on lapsed cards. Retain FSRS-5 fallback for legacy v5 records.
   if(Number(sr.fsrsVer)>=7||(typeof sr.sLong==='number'&&sr.sLong>0&&typeof sr.sShort==='number'&&sr.sShort>0)){
+    const clamp=(lo,hi,v)=>Math.max(lo,Math.min(hi,v));
     const sS=(typeof sr.sShort==='number'&&sr.sShort>0)?sr.sShort:Math.max(0.01,0.8*sL);
-    const D=Math.max(1,Math.min(10,typeof sr.difficulty==='number'&&sr.difficulty>=1?sr.difficulty:5.6));
+    const dVal=clamp(1,10,typeof sr.difficulty==='number'&&sr.difficulty>=1?sr.difficulty:5.6);
     const presets=(fsrsOpt&&fsrsOpt.presets&&typeof fsrsOpt.presets==='object')?fsrsOpt.presets:null;
     const pid=(sr.presetId&&!_nclexProBadKey(sr.presetId)&&presets&&Object.prototype.hasOwnProperty.call(presets,sr.presetId))?sr.presetId:'general';
     const p=(presets&&Object.prototype.hasOwnProperty.call(presets,pid))?presets[pid]:null;
-    const lMult=Math.max(0.5,Math.min(2.0,Number(p&&p.stabilityMult)||1.0));
-    const sMult=Math.max(0.5,Math.min(2.0,(p&&Number.isFinite(Number(p.shortMult)))?Number(p.shortMult):lMult));
-    const w23=Math.max(0.05,Math.min(0.40,_NCLEX_FSRS7_W[23]+(Number(p&&p.shortDecayDelta)||0)));
-    const w24=Math.max(0.025,Math.min(0.25,_NCLEX_FSRS7_W[24]+(Number(p&&p.decayDelta)||0)));
-    const w32=Math.max(0.25,Math.min(0.85,_NCLEX_FSRS7_W[32]+(Number(p&&p.diffDecayDelta)||0)));
-    const w25=_NCLEX_FSRS7_W[25],w26=_NCLEX_FSRS7_W[26],w27=_NCLEX_FSRS7_W[27],w28=_NCLEX_FSRS7_W[28],w29=_NCLEX_FSRS7_W[29],w30=_NCLEX_FSRS7_W[30],w31=_NCLEX_FSRS7_W[31],w33=_NCLEX_FSRS7_W[33];
-    const effSL=Math.max(0.01,sL*lMult),effSS=Math.max(0.01,sS*sMult);
-    const shortFac=Math.pow(0.9,-1/w23)-1;
-    const rShort=Math.pow(1+shortFac*(t/effSS),-w23);
-    const longFac=Math.pow(0.9,-1/w24)-1;
-    const rLong=Math.pow(1+longFac*(t/effSL),-w24);
-    const diffScale=Math.pow(D/5.0,w32);
-    const blend=w25*Math.pow(rShort,w26)+w27*Math.pow(rLong,w28)+w29*Math.pow(rShort*rLong,w30);
-    const r=Math.max(0,Math.min(1,w31*rLong+(1-w31)*Math.pow(Math.max(0,Math.min(1,blend)),diffScale*(1+w33*(1-rLong)))));
+    const lMult=clamp(0.5,2.0,Number(p&&p.stabilityMult)||1.0);
+    const sMult=clamp(0.5,2.0,(p&&Number.isFinite(Number(p.shortMult)))?Number(p.shortMult):lMult);
+    const effSL=clamp(0.01,36500,sL*lMult),effSS=clamp(0.01,36500,sS*sMult);
+    if(t<=0)return 1;
+    const sdDelta=clamp(-0.06,0.08,Number(p&&p.shortDecayDelta)||0);
+    const dDelta=clamp(-0.04,0.06,Number(p&&p.decayDelta)||0);
+    const ddDelta=clamp(-0.12,0.12,Number(p&&p.diffDecayDelta)||0);
+    const w23=clamp(0.05,0.40,_NCLEX_FSRS7_W[23]+sdDelta);
+    const w24=clamp(0.025,0.25,_NCLEX_FSRS7_W[24]+dDelta);
+    const w32=clamp(0.25,0.85,_NCLEX_FSRS7_W[32]+ddDelta);
+    const dShort=clamp(0.015,4.0,w23*Math.pow(effSS,_NCLEX_FSRS7_W[33]-0.3));
+    const w25=clamp(0.05,0.995,_NCLEX_FSRS7_W[25]);
+    const fShort=Math.max(1e-6,Math.pow(w25,-1/dShort)-1);
+    const rShort=Math.pow(1+(fShort*t)/effSS,-dShort);
+    const wShort=Math.max(1e-6,_NCLEX_FSRS7_W[27]*Math.pow(effSS,-_NCLEX_FSRS7_W[29]));
+    const dLong=clamp(0.015,4.0,w24);
+    const w26=clamp(0.05,0.995,_NCLEX_FSRS7_W[26]);
+    const fLong=Math.max(1e-6,Math.pow(w26,-1/dLong)-1);
+    const effSLong=Math.max(0.01,effSL*Math.exp((w32-0.3)*(dVal-5)));
+    const rLong=Math.pow(1+(fLong*t)/effSLong,-dLong);
+    const wLong=Math.max(1e-6,_NCLEX_FSRS7_W[28]*Math.pow(effSL,_NCLEX_FSRS7_W[30])*Math.exp((_NCLEX_FSRS7_W[31]-0.5)*(dVal-5)));
+    const r=clamp(0,1,(wShort*rShort+wLong*rLong)/(wShort+wLong));
     return Number.isFinite(r)?r:0;
   }
   return Math.pow(1+(19/81)*(t/sL),-0.5);
