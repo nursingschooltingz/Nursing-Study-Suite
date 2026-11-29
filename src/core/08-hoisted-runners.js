@@ -774,6 +774,33 @@ function nclexFormatExportMd(filtered,runSummary){
   });
   return out;
 }
+// v24.0: structured raw JSON export for extracted review-book questions (clean schema with id, stem, options, answer, rationale for clinical audit or downstream tooling).
+function nclexFormatExportJson(filtered,runSummary){
+  const list=Array.isArray(filtered)?filtered:[];
+  const questions=list.map((q,i)=>{
+    const {stem,options}=nclexSplitStemOptions(q&&q.question);
+    return {
+      id:String((q&&q.id)||('ext-q-'+(i+1))),
+      number:i+1,
+      stem:options.length?stem:String((q&&q.question)||''),
+      options:options.map(o=>({label:o.label,text:o.text})),
+      answer:String((q&&q.correct_answer)||''),
+      rationale:String((q&&q.rationale)||''),
+      priorityTip:String((q&&q.priority_nursing_tip)||''),
+      strategy:String((q&&q.test_taking_strategy)||''),
+      clinicalJudgment:String((q&&q.clinical_judgment_skill)||''),
+      conditions:Array.isArray(q&&q.diseases_conditions)?q.diseases_conditions.slice():[],
+      answerUnmatched:Boolean(q&&q.answer_unmatched),
+    };
+  });
+  return JSON.stringify({
+    format:'latte-nclex-extracted-v1',
+    exportedAt:new Date().toISOString(),
+    count:questions.length,
+    runSummary:runSummary||null,
+    questions,
+  },null,2);
+}
 async function n2aRunImagesWithEnv(env){
   const {cfg,images,busy,setError,setLog,setBusy,setProgress,abortRef,fresh,cacheRef,setCacheCount,deck,extraTags,sourceTag,aiAnswers,thinking,pushLog,setResults,results}=env;
   const runImages=async()=>{

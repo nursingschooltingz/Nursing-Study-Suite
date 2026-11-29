@@ -2,6 +2,8 @@
 
 // v24.0 production hardening regression suite (P0–P2 fixes across transport, extraction,
 // runners, NCLEX Pro vault sync, FSRS-7 dual-trace parity, UI resilience, and offline CLI tooling).
+const fs = require('fs');
+const path = require('path');
 const zlib = require('zlib');
 const { webcrypto } = require('crypto');
 const { extractSpan, parseMeasurementArgs } = require('./repo-checks');
@@ -42,8 +44,8 @@ module.exports = async function runV240ProductionHardeningTests(S, t) {
   )(n => String(n || '').split('.').pop().toLowerCase(), f => f.name, async () => [], () => {}, async () => '{}', () => false, JSON.parse, s => s);
 
   const buildSync = (fetchFn) => new Function(
-    'crypto', 'fetch', 'Blob', 'Response', 'DecompressionStream', 'CompressionStream', 'TextEncoder', 'TextDecoder', 'btoa', 'atob', 'kbFactView', 'kbDigest', 'kbCollectScopeCatalog', 'URL', 'localStorage',
-    syncCode + '\nreturn {nclexProCompactCaseClinicalData,nclexProConvertAnkiDeck,nclexProAnalyzeWeakTagPrescription,nclexProNormalizeTombstoneMap,nclexProBoundedGunzipText,nclexProFsrsRetrievability,nclexProVaultSession,nclexProClearVaultKeyCache,nclexProSyncToCloud,ngOrderingAnswers};'
+    'crypto', 'fetch', 'Blob', 'Response', 'DecompressionStream', 'CompressionStream', 'TextEncoder', 'TextDecoder', 'btoa', 'atob', 'kbFactView', 'kbDigest', 'kbCollectScopeCatalog', 'URL', 'localStorage', 'nclexSplitStemOptions',
+    syncCode + '\nreturn {nclexProCompactCaseClinicalData,nclexProConvertAnkiDeck,nclexProAnalyzeWeakTagPrescription,nclexProNormalizeTombstoneMap,nclexProBoundedGunzipText,nclexProFsrsRetrievability,nclexProVaultSession,nclexProClearVaultKeyCache,nclexProSyncToCloud,ngOrderingAnswers,ngWorksheetExportJson,nclexProConvertExtractedQuestions};'
   )(
     webcrypto, fetchFn || (async () => ({ ok: false, status: 404, json: async () => ({}) })),
     Blob, Response, DecompressionStream, CompressionStream, TextEncoder, TextDecoder,
@@ -53,7 +55,18 @@ module.exports = async function runV240ProductionHardeningTests(S, t) {
     s => 'dig-' + String(s || '').length,
     KB.kbCollectScopeCatalog,
     URL,
-    { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    (qStr) => {
+      const lines = String(qStr || '').split(/\r?\n/);
+      const opts = [];
+      const stemLines = [];
+      for (const ln of lines) {
+        const m = ln.match(/^\s*([A-H]|[1-8])[.)]\s+(.+)$/i);
+        if (m) opts.push({ label: m[1].toUpperCase(), text: m[2].trim() });
+        else if (!opts.length) stemLines.push(ln);
+      }
+      return { stem: stemLines.join('\n').trim(), options: opts };
+    }
   );
 
   const SYNC = buildSync();
@@ -299,5 +312,72 @@ module.exports = async function runV240ProductionHardeningTests(S, t) {
     try { parseMeasurementArgs(['--dry-run', '--model', 'gemini-4-carbon', '--level', 'xhigh'], 'neia'); } catch { carbonCliRejected = true; }
     t('v24.0 (CLI tooling — PDF preamble scan & Carbon xhigh guard): inspectPdfTocBuffer accepts %PDF- within first 1024 bytes and parseMeasurementArgs rejects Carbon --level xhigh',
       tocRes && tocRes.numPages === 1 && carbonCliRejected);
+  }
+
+  // 11. Complete Raw + NCLEX Pro .json Exports (#5) & Antigravity Clinical Audit Prompt doc (#1)
+  {
+    const syncHelpers = buildSync();
+    const ankiJsonFn = new Function(
+      'ankiSelection', 'parseAnkiClozes', 'ankiSourcePointers',
+      span('function ankiExportJson(', '\n// v16.0: actual review fronts') + '\nreturn ankiExportJson;'
+    )(
+      (cards) => ({ kept: cards.filter(c => c.keep) }),
+      (txt) => ({ indices: [...new Set([...String(txt || '').matchAll(/\{\{c(\d+)::/g)].map(m => Number(m[1])))] }),
+      () => ['Ch. 12 p. 201']
+    );
+    const ankiOut = JSON.parse(ankiJsonFn([
+      { id: 'n1', keep: true, text: 'Digoxin toxicity causes {{c1::yellow-green halos}}', extra: 'Check K+', tags: 'Tier::1 Condition::Heart_Failure', factIds: ['fact-1'] },
+      { id: 'n2', keep: false, text: 'Excluded {{c1::card}}', extra: '', tags: 'Tier::2', factIds: ['fact-2'] },
+    ], null, true, 'all', true, false, null));
+    t('v24.0 (JSON Exports — Anki raw .json): ankiExportJson emits kept notes with id, tier, tags array, clozeCount, factIds & sourcePointers',
+      ankiOut.format === 'latte-anki-notes-v1' && ankiOut.count === 1 && ankiOut.notes[0].id === 'n1' &&
+      ankiOut.notes[0].clozeCount === 1 && ankiOut.notes[0].factIds[0] === 'fact-1' &&
+      ankiOut.notes[0].sourcePointers[0] === 'Ch. 12 p. 201');
+
+    const extJsonFn = new Function(
+      'nclexSplitStemOptions',
+      span('function nclexFormatExportJson(', '\nasync function n2aRunImagesWithEnv(') + '\nreturn nclexFormatExportJson;'
+    )((qStr) => {
+      const lines = String(qStr || '').split(/\r?\n/);
+      const opts = [], stemLines = [];
+      for (const ln of lines) {
+        const m = ln.match(/^\s*([A-H]|[1-8])[.)]\s+(.+)$/i);
+        if (m) opts.push({ label: m[1].toUpperCase(), text: m[2].trim() });
+        else if (!opts.length) stemLines.push(ln);
+      }
+      return { stem: stemLines.join('\n').trim(), options: opts };
+    });
+    const sampleExtracted = [
+      { id: 'ext-101', question: 'Which client should the nurse assess first?\nA. Stable COPD\nB. Stridor post-thyroidectomy\nC. Pain 4/10\nD. Discharge teaching', correct_answer: 'B', rationale: 'Airway obstruction from laryngeal edema is life-threatening.', priority_nursing_tip: 'ABCs first', test_taking_strategy: 'Maslow/ABC', clinical_judgment_skill: 'Prioritize Hypotheses', diseases_conditions: ['Hyperthyroidism'] },
+      { id: 'ext-102', question: 'Select all that apply for hyperkalemia:\nA. Peaked T waves\nB. Calcium gluconate\nC. Kayexalate\nD. Oral potassium', correct_answer: 'A, B, C', rationale: 'Calcium stabilizes myocardium; D worsens hyperkalemia.', diseases_conditions: ['Hyperkalemia'] },
+    ];
+    const extRaw = JSON.parse(extJsonFn(sampleExtracted, { status: 'complete' }));
+    const extPro = syncHelpers.nclexProConvertExtractedQuestions(sampleExtracted, { setName: 'Saunders Ch. 10' });
+    t('v24.0 (JSON Exports — NCLEX Extractor raw & NCLEX Pro .json): emits clean review JSON and converts MCQ + SATA into NCLEX Pro ai-bank schema',
+      extRaw.format === 'latte-nclex-extracted-v1' && extRaw.count === 2 && extRaw.questions[0].id === 'ext-101' && extRaw.questions[0].options.length === 4 &&
+      extPro.items.length === 2 && extPro.items[0].t === 'mcq' && extPro.items[0].cor === 1 && extPro.items[0].pri === true &&
+      extPro.items[1].t === 'sata' && JSON.stringify(extPro.items[1].cor) === '[0,1,2]');
+
+    const wsSample = {
+      questions: ['1. A client with heart failure receives furosemide. Which lab value requires immediate intervention?\nA. Sodium 138 mEq/L\nB. Potassium 2.8 mEq/L\nC. Glucose 95 mg/dL\nD. Calcium 9.1 mg/dL'],
+      answers: ['1. Answer: B (Tier 1) [CJMM: Recognize Cues]\n✓ B. Hypokalemia (<3.5 mEq/L) risks lethal arrhythmias (fact-1).\n✗ A. Normal sodium.\nStrategy: Safety / electrolytes.'],
+    };
+    const kbSample = { metadata: { course: 'NUR 221', exam: 'Exam 2' }, conditions: [{ id: 'hf', name: 'Heart Failure', concept: 'Perfusion', facts: [{ id: 'fact-1', tier: 1, latteBucket: 'Analyze', text: 'Furosemide causes hypokalemia' }] }] };
+    const wsRaw = JSON.parse(syncHelpers.ngWorksheetExportJson(wsSample, [], kbSample));
+    t('v24.0 (JSON Exports — NCLEX Generator raw .json & Case Study single/packet .json buttons): exports structured worksheet JSON with factIds and wires all missing .json UI buttons',
+      wsRaw.format === 'latte-nclex-worksheet-v1' && wsRaw.count === 1 && wsRaw.questions[0].id === 'ng-q-1' &&
+      wsRaw.questions[0].factIds.includes('fact-1') &&
+      S.includes("'LATTE-Case-Study.json'") && S.includes("'NCLEX-Pro-Sync-Case-Packet.json'") &&
+      S.includes("'nclex_questions.json'") && S.includes("'NCLEX-Pro-Sync-Extracted.json'") &&
+      S.includes("'NCLEX-Practice-Questions.json'") && S.includes("'latte_anki_notes'"));
+
+    const promptDocPath = path.join(__dirname, '..', 'docs', 'ANTIGRAVITY-NCLEX-REVIEW-PROMPT.md');
+    const promptDoc = fs.existsSync(promptDocPath) ? fs.readFileSync(promptDocPath, 'utf8') : '';
+    t('v24.0 (Clinical Review Prompt doc #1): docs/ANTIGRAVITY-NCLEX-REVIEW-PROMPT.md exists with all 4 required GitHub issue fields and live search_web verification rule',
+      promptDoc.includes('the question `id`') &&
+      promptDoc.includes('what the current answer or rationale says') &&
+      promptDoc.includes('what it should say') &&
+      promptDoc.includes('the guideline, the issuing body, and the year') &&
+      promptDoc.includes('search_web'));
   }
 };

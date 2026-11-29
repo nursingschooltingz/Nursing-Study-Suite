@@ -7990,6 +7990,41 @@ function ankiExportText(cards,batch,current,tier,html,references,trapAudit=false
   }).join('\n');
   return (html?'#separator:Pipe\n#html:true\n#notetype:Cloze\n#tags column:3\n':'')+body;
 }
+// v24.0: structured raw JSON export for Anki cloze notes preserving factIds, sourcePointers, tags, and optional 4-Pillar Trap Audit.
+function ankiExportJson(cards,batch,current,tier,references=false,trapAudit=false,exportTags=null){
+  const kept=ankiSelection(cards,current,tier).kept;
+  if(!kept.length)return '';
+  const notes=kept.map((c,i)=>{
+    const tagsStr=exportTags&&typeof ankiComposeExportTags==='function'?ankiComposeExportTags(c,batch,current,exportTags):String(c.tags||'');
+    const tags=tagsStr.split(/\s+/).filter(Boolean);
+    const tierM=tagsStr.match(/\bTier::([123])\b/i);
+    const parsed=parseAnkiClozes(c.text);
+    const audit=trapAudit&&typeof ankiCardTrapAudit==='function'?ankiCardTrapAudit(c,batch,current):null;
+    const rec={
+      id:c.id||('anki-note-'+(i+1)),
+      tier:tierM?tierM[1]:'1',
+      text:String(c.text||''),
+      extra:String(c.extra||''),
+      tags,
+      clozeCount:parsed.indices.length,
+      factIds:Array.isArray(c.factIds)?c.factIds.slice():[],
+    };
+    if(references&&typeof ankiSourcePointers==='function'){
+      rec.sourcePointers=ankiSourcePointers(c,batch,current);
+    }
+    if(audit&&audit.lines&&audit.lines.length){
+      rec.trapAudit={condition:audit.condition,lines:audit.lines};
+    }
+    return rec;
+  });
+  return JSON.stringify({
+    format:'latte-anki-notes-v1',
+    exportedAt:new Date().toISOString(),
+    tier:tier||'all',
+    count:notes.length,
+    notes,
+  },null,2);
+}
 // v16.0: actual review fronts can reveal an answer in another cloze or plain text.
 // Match complete literal tokens only; do not erase case, punctuation, units or signs.
 // v16.3: range connector equivalence can expose an answer while units and comparators still matter.
@@ -18676,6 +18711,33 @@ function nclexFormatExportMd(filtered,runSummary){
   });
   return out;
 }
+// v24.0: structured raw JSON export for extracted review-book questions (clean schema with id, stem, options, answer, rationale for clinical audit or downstream tooling).
+function nclexFormatExportJson(filtered,runSummary){
+  const list=Array.isArray(filtered)?filtered:[];
+  const questions=list.map((q,i)=>{
+    const {stem,options}=nclexSplitStemOptions(q&&q.question);
+    return {
+      id:String((q&&q.id)||('ext-q-'+(i+1))),
+      number:i+1,
+      stem:options.length?stem:String((q&&q.question)||''),
+      options:options.map(o=>({label:o.label,text:o.text})),
+      answer:String((q&&q.correct_answer)||''),
+      rationale:String((q&&q.rationale)||''),
+      priorityTip:String((q&&q.priority_nursing_tip)||''),
+      strategy:String((q&&q.test_taking_strategy)||''),
+      clinicalJudgment:String((q&&q.clinical_judgment_skill)||''),
+      conditions:Array.isArray(q&&q.diseases_conditions)?q.diseases_conditions.slice():[],
+      answerUnmatched:Boolean(q&&q.answer_unmatched),
+    };
+  });
+  return JSON.stringify({
+    format:'latte-nclex-extracted-v1',
+    exportedAt:new Date().toISOString(),
+    count:questions.length,
+    runSummary:runSummary||null,
+    questions,
+  },null,2);
+}
 async function n2aRunImagesWithEnv(env){
   const {cfg,images,busy,setError,setLog,setBusy,setProgress,abortRef,fresh,cacheRef,setCacheCount,deck,extraTags,sourceTag,aiAnswers,thinking,pushLog,setResults,results}=env;
   const runImages=async()=>{
@@ -19733,6 +19795,144 @@ function nclexProConvertWorksheet(ws,batches,kb,opts={}){
     });
   }
   return{set:{setId,name:setName,kind:'worksheet',createdAt,updatedAt:createdAt,count:items.length,kbKey:km.kbKey||undefined,course:metaCourse||undefined,exam:metaExam||undefined,examKey:km.examKey||undefined},items,skipped};
+}
+// v24.0: clean raw structured JSON export for NCLEX Generator worksheets (preserves id, stem, options, answer, per-option rationales, strategy, factIds, and audit status for clinical review).
+function ngWorksheetExportJson(ws,batches,kb){
+  const km=nclexProKbMeta(kb);
+  const qBlocks=ngSplitNumbered((ws&&Array.isArray(ws.questions)?ws.questions:[]).join('\n\n'));
+  const aBlocks=ngSplitNumbered((ws&&Array.isArray(ws.answers)?ws.answers:[]).join('\n\n'));
+  const keyMap=new Map(aBlocks.map(b=>[b.num,ngParseKeyItem(b)]));
+  const qFactMap=new Map();
+  let cumNum=0;
+  for(const b of (Array.isArray(batches)?batches:[])){
+    if(!b)continue;
+    const cMap=new Map();
+    for(const line of String(b.p1||'').split(/\r?\n/)){
+      const cm=line.match(/^\s*(C\d+)\b/i);
+      if(!cm)continue;
+      const fids=[...line.matchAll(/\bfact-\d+\b/gi)].map(m=>m[0].toLowerCase());
+      if(fids.length)cMap.set(cm[1].toUpperCase(),fids);
+    }
+    const bQs=ngSplitNumbered(b.p3||''),bKs=new Map(ngSplitNumbered(b.p4||'').map(x=>[x.num,x.text||'']));
+    const p2Lines=String(b.p2||'').split(/\r?\n/);
+    for(const bq of bQs){
+      cumNum++;
+      const kTxt=bKs.get(bq.num)||'';
+      const p2Hit=p2Lines.filter(l=>new RegExp('^\\s*Q?'+bq.num+'\\b','i').test(l)).join(' ');
+      const blob=bq.text+'\n'+kTxt+'\n'+p2Hit;
+      const ids=new Set([...blob.matchAll(/\bfact-\d+\b/gi)].map(m=>m[0].toLowerCase()));
+      for(const cm of blob.matchAll(/\bC(\d+)\b/gi)){
+        const mapped=cMap.get('C'+cm[1]);
+        if(mapped)for(const fid of mapped)ids.add(fid);
+      }
+      if(ids.size)qFactMap.set(cumNum,[...ids]);
+    }
+  }
+  const questions=qBlocks.map(qb=>{
+    const parsed=ngParseItem(qb);
+    const key=keyMap.get(qb.num)||null;
+    const stratM=String(key&&key.raw||'').match(/^[ \t]*Strategy:[ \t]*([^\n]+)/im);
+    const inlineIds=[...(String(qb.text||'')+'\n'+String(key&&key.raw||'')).matchAll(/\bfact-\d+\b/gi)].map(m=>m[0].toLowerCase());
+    const fm=km.resolveFactMeta([...(qFactMap.get(qb.num)||[]),...inlineIds]);
+    return {
+      id:'ng-q-'+qb.num,
+      number:qb.num,
+      type:(parsed&&parsed.type)||'MCQ',
+      tier:(key&&key.tier)||fm.tier||1,
+      cjmm:(key&&key.cjmm)||'',
+      stem:(parsed&&parsed.stem)||String(qb.text||''),
+      options:(parsed&&Array.isArray(parsed.options)?parsed.options:[]).map(o=>({label:o.label,text:o.text})),
+      answer:String((key&&key.answer)||''),
+      rationales:(key&&Array.isArray(key.rationales)?key.rationales:[]).map(r=>({label:r.label,kind:r.kind,text:ngRationaleText(r.text)})),
+      rationaleSummary:key?ngRationaleText(key.answerBody||key.answer||''):'',
+      strategy:stratM?stratM[1].trim():'',
+      factIds:fm.factIds,
+      concepts:fm.conceptNames,
+      conditions:fm.conditionNames,
+    };
+  });
+  return JSON.stringify({
+    format:'latte-nclex-worksheet-v1',
+    exportedAt:new Date().toISOString(),
+    metadata:{course:km.course||'',exam:km.exam||'',kbKey:km.kbKey||''},
+    count:questions.length,
+    questions,
+  },null,2);
+}
+// v24.0: convert extracted NCLEXExtractor review-book questions into NCLEX Pro ai-bank sync JSON schema.
+function nclexProConvertExtractedQuestions(filtered,opts={}){
+  const list=Array.isArray(filtered)?filtered:[];
+  const setName=String(opts.setName||'Extracted NCLEX Review Questions').trim();
+  const createdAt=new Date().toISOString();
+  const setId='set_ext_'+nclexProHashId(setName+'|'+createdAt.slice(0,16)).slice(3);
+  const items=[];
+  let skipped=0;
+  for(let i=0;i<list.length;i++){
+    const q=list[i];
+    if(!q||!q.question){skipped++;continue;}
+    const {stem,options}=nclexSplitStemOptions(q.question);
+    const cleanStem=(options.length?stem:String(q.question||'')).trim();
+    if(!cleanStem){skipped++;continue;}
+    const rawAns=String(q.correct_answer||'').trim();
+    const optsArr=options.map(o=>String(o.text||'').trim());
+    const labels=options.map(o=>String(o.label||'').toUpperCase());
+    let t='mcq',cor=0,unit='';
+    if(optsArr.length>=2){
+      const ansTokens=[...new Set((rawAns.toUpperCase().match(/\b([A-H]|[1-8])\b/g)||[]))];
+      const matchedIdxs=[];
+      for(const tok of ansTokens){
+        const idx=labels.indexOf(tok);
+        if(idx>=0&&!matchedIdxs.includes(idx))matchedIdxs.push(idx);
+      }
+      if(!matchedIdxs.length){
+        // Fallback: match numeric 1-based answer against A-H options
+        for(const tok of ansTokens){
+          if(/^[1-8]$/.test(tok)){
+            const idx=parseInt(tok,10)-1;
+            if(idx>=0&&idx<optsArr.length&&!matchedIdxs.includes(idx))matchedIdxs.push(idx);
+          }
+        }
+      }
+      if(!matchedIdxs.length){skipped++;continue;}
+      if(matchedIdxs.length>1||/\bselect\s+all\s+that\s+apply\b/i.test(cleanStem)){
+        t='sata';
+        cor=matchedIdxs.sort((a,b)=>a-b);
+      }else{
+        t='mcq';
+        cor=matchedIdxs[0];
+      }
+    }else if(rawAns){
+      t='fill_blank';
+      const numM=rawAns.match(/(-?\d+(?:\.\d+)?)\s*([a-zA-Z/%][a-zA-Z0-9/% .-]*)?/);
+      cor=numM?numM[1].trim():rawAns;
+      unit=numM&&numM[2]?numM[2].trim():'';
+    }else{
+      skipped++;continue;
+    }
+    const rat=String(q.rationale||'').trim();
+    const tip=[q.priority_nursing_tip,q.test_taking_strategy].filter(Boolean).join(' · ').trim();
+    const isPri=/\b(first|priority|immediately|most important|delegate|assess first)\b/i.test(cleanStem);
+    const conds=Array.isArray(q.diseases_conditions)?q.diseases_conditions.map(x=>String(x||'').trim()).filter(Boolean):[];
+    items.push({
+      aiId:nclexProHashId(setName+'|'+cleanStem+'|'+optsArr.join('|')),
+      setId,setName,t,
+      d:nclexProInferDomain(cleanStem+' '+rat),
+      b:Math.round(((t==='sata'?0.45:0.15)+(isPri?0.25:0))*100)/100,
+      tier:1,
+      clinicalLayer:'rn',
+      stem:cleanStem,
+      opts:optsArr.length?optsArr:undefined,
+      cor,
+      unit:unit||undefined,
+      rat,tip,
+      ref:'✨ Extracted · '+setName+' (Q'+(i+1)+')',
+      cjs:String(q.clinical_judgment_skill||'').trim(),
+      pri:isPri,
+      conceptNames:[],
+      conditionNames:conds,
+    });
+  }
+  return {set:{setId,name:setName,kind:'extracted',createdAt,updatedAt:createdAt,count:items.length},items,skipped};
 }
 
 function nclexProConvertCaseStudy(cs,kb,opts={}){
@@ -20992,7 +21192,7 @@ function NclexProWeakTagBridge({idPrefix,mode,kb,passphrase,vaultUrl,unlockedCou
     )
   );
 }
-function NgWorksheetPanel({ws,totalConcepts,view,setView,wsMd,workMd,syncState,onSync,onExportJson,diagnosticsAtEnd=true,setDiagnosticsAtEnd}){
+function NgWorksheetPanel({ws,totalConcepts,view,setView,wsMd,workMd,syncState,onSync,onExportJson,onExportRawJson,diagnosticsAtEnd=true,setDiagnosticsAtEnd}){
   const h=React.createElement;
   const preStyle={whiteSpace:'pre-wrap',fontFamily:'var(--font-mono)',fontSize:12,lineHeight:1.7,color:'var(--text)',background:'transparent',border:'none',padding:0,margin:0};
   return h(React.Fragment,null,
@@ -21002,6 +21202,7 @@ function NgWorksheetPanel({ws,totalConcepts,view,setView,wsMd,workMd,syncState,o
       h('button',{className:'btn-secondary',onClick:()=>copyText(view==='worksheet'?wsMd:workMd)},'📋 Copy'),
       h('button',{className:'btn-secondary',onClick:()=>exportAsMd(view==='worksheet'?wsMd:workMd,view==='worksheet'?'NCLEX-Practice-Questions.md':'NCLEX-Audit-Trail.md')},'⬇ .md'),
       h('button',{className:'btn-secondary',onClick:()=>exportAsTxt(view==='worksheet'?wsMd:workMd,view==='worksheet'?'NCLEX-Practice-Questions.txt':'NCLEX-Audit-Trail.txt')},'⬇ .txt'),
+      typeof onExportRawJson==='function'&&h('button',{className:'btn-secondary',onClick:onExportRawJson},'⬇ .json'),
       h('button',{className:'btn-secondary',onClick:()=>exportAsPdf(view==='worksheet'?wsMd:workMd,view==='worksheet'?'NCLEX Practice Questions':'NCLEX Audit Trail',ws.count+' questions')},'🖨 PDF'),
       h('button',{className:'btn-secondary',disabled:syncState.busy,onClick:onSync},syncState.busy?'⟳ Syncing…':'☁ Sync to NCLEX Pro'),
       h('button',{className:'btn-secondary',onClick:onExportJson},'⬇ NCLEX Pro .json')
@@ -23149,6 +23350,12 @@ INSTRUCTIONS FOR FOCUS CONTEXT:
     if (!text) return;
     downloadBlob(new Blob([text], { type: "text/plain" }), "latte_anki_import" + (tierFilter !== "all" ? "_tier" + tierFilter : "") + ".txt");
   }, [cards, batch, current, tierFilter, ankiHeader, includeSources, includeTrapAudit, trapAuditMode, includeSuiteSourceTag, effSuiteSourceTag, alwaysStampRnCore]);
+  const exportJson = useCallback(() => {
+    const exportTags = includeSuiteSourceTag && effSuiteSourceTag || alwaysStampRnCore ? { sourceTag: includeSuiteSourceTag ? effSuiteSourceTag : "", alwaysRnCore: alwaysStampRnCore } : null;
+    const json = ankiExportJson(cards, batch, current, tierFilter, includeSources, includeTrapAudit, exportTags);
+    if (!json) return;
+    downloadBlob(new Blob([json], { type: "application/json" }), "latte_anki_notes" + (tierFilter !== "all" ? "_tier" + tierFilter : "") + ".json");
+  }, [cards, batch, current, tierFilter, includeSources, includeTrapAudit, includeSuiteSourceTag, effSuiteSourceTag, alwaysStampRnCore]);
   const keptCount = selected.kept.length;
   const trapAuditCount = useMemo(() => selected.kept.filter((c) => ankiCardTrapAudit(c, batch, current)).length, [selected.kept, batch, current]);
   const liveLint = useMemo(() => cards.filter((c) => c.lint && c.lint.length).length, [cards]);
@@ -23177,7 +23384,7 @@ INSTRUCTIONS FOR FOCUS CONTEXT:
     busy && /* @__PURE__ */ React.createElement(RunStatus, { label: "Anki generation", value: prog, detail: /* @__PURE__ */ React.createElement(React.Fragment, null, logs.length ? "[" + logs[logs.length - 1].ts + "] " + logs[logs.length - 1].msg : "Starting\u2026", liveKB > 0 && /* @__PURE__ */ React.createElement("span", null, " \xB7 receiving ", liveKB, " KB")) }),
     logs.length > 0 && /* @__PURE__ */ React.createElement(Disclose, { summary: "Generation log", open: logs.some((l) => l.t === "err"), note: logs.length + " line(s)" + (logs.filter((l) => l.t === "err").length ? " \xB7 " + logs.filter((l) => l.t === "err").length + " error(s)" : "") }, /* @__PURE__ */ React.createElement("div", { className: "log-stream" }, logs.map((l, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { color: l.t === "ok" ? "var(--accent-green)" : l.t === "err" ? "var(--accent-red)" : l.t === "warn" ? "var(--accent-warm)" : "var(--text-dim)" } }, "[", l.ts, "] ", l.msg)))),
     sourceConflicts.length > 0 && /* @__PURE__ */ React.createElement("details", { style: { marginBottom: 12, color: "var(--accent-warm)" } }, /* @__PURE__ */ React.createElement("summary", null, "Source inconsistencies (", sourceConflicts.length, ")", batch && !current ? " \xB7 captured earlier KB" : ""), sourceConflicts.map((f, i) => /* @__PURE__ */ React.createElement("p", { key: f.factId + ":" + i }, f.factId, ": ", f.msg)), /* @__PURE__ */ React.createElement("p", null, "Original source values are preserved. These warnings do not block generation or export.")),
-    (cards.length > 0 || batch) && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(ResultsHead, { title: "Cloze notes", count: /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: "var(--text-dim)" } }, /* @__PURE__ */ React.createElement("b", { style: { color: "var(--text)" } }, displayedCards.length), " matching \xB7 ", filteredCards.length, " notes \xB7 ", /* @__PURE__ */ React.createElement("b", { style: { color: "var(--accent-green)" } }, keptCount), " kept notes \u2192 ", selected.reviews, " review cards", filteredCards.filter((c) => c.lint && c.lint.length).length > 0 && /* @__PURE__ */ React.createElement("span", { style: { color: "var(--accent-warm)" } }, " \xB7 ", filteredCards.filter((c) => c.lint && c.lint.length).length, " lint")) }, /* @__PURE__ */ React.createElement("div", { className: "segmented-control", role: "group", "aria-label": "Anki review view" }, ["table", "list", "preview"].map((v) => /* @__PURE__ */ React.createElement("button", { key: v, "aria-pressed": view === v, onClick: () => setView(v) }, v === "table" ? "Table" : v === "list" ? "List" : "Preview"))), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: exportTxt, disabled: !keptCount }, "\u2B07 Export .txt"), typeof AnkiNclexProSyncButtons === "function" && /* @__PURE__ */ React.createElement(AnkiNclexProSyncButtons, { kept: selected.kept, keptCount, batch, kb: K.knowledgeBase, includeTrapAudit, current, passphrase: cfg.nclexProPass, vaultUrl: cfg.nclexProUrl, scopeLabel: [ankiConditionFilter.trim(), !["all", "rn-only"].includes(ankiScopeMode) ? ankiScopeMode : ""].filter(Boolean).join(" \xB7 "), syncState: ankiSyncState, setSyncState: setAnkiSyncState })), typeof NclexProSyncBanner === "function" && /* @__PURE__ */ React.createElement(NclexProSyncBanner, { state: ankiSyncState }), /* @__PURE__ */ React.createElement("div", { className: "meta-row" }, /* @__PURE__ */ React.createElement("label", { title: "Prepend #separator:Pipe / #notetype:Cloze / #tags column:3 and HTML-escape < > & so the file imports in one click. Leave off if your importer maps fields manually." }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: ankiHeader, onChange: (e) => setAnkiHeader(e.target.checked), style: { accentColor: "var(--accent)" } }), "Anki header"), /* @__PURE__ */ React.createElement("label", null, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: includeSources, onChange: (e) => setIncludeSources(e.target.checked) }), "Include source references"), /* @__PURE__ */ React.createElement("label", { title: "Injects a concise, source-grounded 4-Pillar Trap Audit ([1] Twin, [2] 1st vs. Rx, [3] Hold / Never, [4] Slope) into the exported Extra (Back Extra) field for every single-exemplar note whose condition has trap-mapped facts. Leaves editable Extra cells, numeric checks, and Gizmo imports untouched." }, /* @__PURE__ */ React.createElement("input", { id: "anki-include-trap-audit", type: "checkbox", checked: includeTrapAudit, onChange: (e) => setIncludeTrapAudit(e.target.checked), style: { accentColor: "var(--accent)" } }), "4-Pillar Trap Audit in Extra", trapAuditCount > 0 && /* @__PURE__ */ React.createElement("span", null, " (", trapAuditCount, ")")), includeTrapAudit && /* @__PURE__ */ React.createElement("span", { role: "group", "aria-label": "4-Pillar Trap Audit display mode", style: { display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", "aria-pressed": trapAuditMode === "open", style: { padding: "2px 8px", fontSize: 11, borderColor: trapAuditMode === "open" ? "var(--accent)" : void 0, color: trapAuditMode === "open" ? "var(--accent)" : void 0 }, onClick: () => setTrapAuditMode("open") }, "Always open"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", "aria-pressed": trapAuditMode === "collapsible", style: { padding: "2px 8px", fontSize: 11, borderColor: trapAuditMode === "collapsible" ? "var(--accent)" : void 0, color: trapAuditMode === "collapsible" ? "var(--accent)" : void 0 }, onClick: () => {
+    (cards.length > 0 || batch) && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(ResultsHead, { title: "Cloze notes", count: /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: "var(--text-dim)" } }, /* @__PURE__ */ React.createElement("b", { style: { color: "var(--text)" } }, displayedCards.length), " matching \xB7 ", filteredCards.length, " notes \xB7 ", /* @__PURE__ */ React.createElement("b", { style: { color: "var(--accent-green)" } }, keptCount), " kept notes \u2192 ", selected.reviews, " review cards", filteredCards.filter((c) => c.lint && c.lint.length).length > 0 && /* @__PURE__ */ React.createElement("span", { style: { color: "var(--accent-warm)" } }, " \xB7 ", filteredCards.filter((c) => c.lint && c.lint.length).length, " lint")) }, /* @__PURE__ */ React.createElement("div", { className: "segmented-control", role: "group", "aria-label": "Anki review view" }, ["table", "list", "preview"].map((v) => /* @__PURE__ */ React.createElement("button", { key: v, "aria-pressed": view === v, onClick: () => setView(v) }, v === "table" ? "Table" : v === "list" ? "List" : "Preview"))), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: exportTxt, disabled: !keptCount }, "\u2B07 Export .txt"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: exportJson, disabled: !keptCount }, "\u2B07 .json"), typeof AnkiNclexProSyncButtons === "function" && /* @__PURE__ */ React.createElement(AnkiNclexProSyncButtons, { kept: selected.kept, keptCount, batch, kb: K.knowledgeBase, includeTrapAudit, current, passphrase: cfg.nclexProPass, vaultUrl: cfg.nclexProUrl, scopeLabel: [ankiConditionFilter.trim(), !["all", "rn-only"].includes(ankiScopeMode) ? ankiScopeMode : ""].filter(Boolean).join(" \xB7 "), syncState: ankiSyncState, setSyncState: setAnkiSyncState })), typeof NclexProSyncBanner === "function" && /* @__PURE__ */ React.createElement(NclexProSyncBanner, { state: ankiSyncState }), /* @__PURE__ */ React.createElement("div", { className: "meta-row" }, /* @__PURE__ */ React.createElement("label", { title: "Prepend #separator:Pipe / #notetype:Cloze / #tags column:3 and HTML-escape < > & so the file imports in one click. Leave off if your importer maps fields manually." }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: ankiHeader, onChange: (e) => setAnkiHeader(e.target.checked), style: { accentColor: "var(--accent)" } }), "Anki header"), /* @__PURE__ */ React.createElement("label", null, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: includeSources, onChange: (e) => setIncludeSources(e.target.checked) }), "Include source references"), /* @__PURE__ */ React.createElement("label", { title: "Injects a concise, source-grounded 4-Pillar Trap Audit ([1] Twin, [2] 1st vs. Rx, [3] Hold / Never, [4] Slope) into the exported Extra (Back Extra) field for every single-exemplar note whose condition has trap-mapped facts. Leaves editable Extra cells, numeric checks, and Gizmo imports untouched." }, /* @__PURE__ */ React.createElement("input", { id: "anki-include-trap-audit", type: "checkbox", checked: includeTrapAudit, onChange: (e) => setIncludeTrapAudit(e.target.checked), style: { accentColor: "var(--accent)" } }), "4-Pillar Trap Audit in Extra", trapAuditCount > 0 && /* @__PURE__ */ React.createElement("span", null, " (", trapAuditCount, ")")), includeTrapAudit && /* @__PURE__ */ React.createElement("span", { role: "group", "aria-label": "4-Pillar Trap Audit display mode", style: { display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", "aria-pressed": trapAuditMode === "open", style: { padding: "2px 8px", fontSize: 11, borderColor: trapAuditMode === "open" ? "var(--accent)" : void 0, color: trapAuditMode === "open" ? "var(--accent)" : void 0 }, onClick: () => setTrapAuditMode("open") }, "Always open"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", "aria-pressed": trapAuditMode === "collapsible", style: { padding: "2px 8px", fontSize: 11, borderColor: trapAuditMode === "collapsible" ? "var(--accent)" : void 0, color: trapAuditMode === "collapsible" ? "var(--accent)" : void 0 }, onClick: () => {
       setTrapAuditMode("collapsible");
       if (!ankiHeader) setAnkiHeader(true);
     } }, "Collapsible (<details>)")), includeTrapAudit && trapAuditCount > 0 && !ankiHeader && /* @__PURE__ */ React.createElement("span", { style: { color: "var(--accent-warm)" } }, "Check ", /* @__PURE__ */ React.createElement("b", null, "Anki header"), " (#html:true) for multi-line iOS formatting (", /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-ghost", style: { padding: "0 4px", fontSize: 11, textDecoration: "underline" }, onClick: () => setAnkiHeader(true) }, "enable"), ")."), /* @__PURE__ */ React.createElement("label", { title: "Appends Source::Suite::<Course>_<Exam> at export without editing Tags cells." }, /* @__PURE__ */ React.createElement("input", { id: "anki-include-source-tag", type: "checkbox", checked: includeSuiteSourceTag, onChange: (e) => setIncludeSuiteSourceTag(e.target.checked), style: { accentColor: "var(--accent)" } }), "Source::Suite::", effSuiteSourceTag || "tag"), includeSuiteSourceTag && /* @__PURE__ */ React.createElement("input", { id: "anki-source-tag-input", "aria-label": "Suite export source tag", type: "text", value: suiteSourceTagOverride, onChange: (e) => setSuiteSourceTagOverride(e.target.value), placeholder: defaultSuiteSourceTag || "NUR221_Exam1", style: { width: 140, padding: "2px 6px", fontSize: 11, fontFamily: "var(--font-mono)" } }), /* @__PURE__ */ React.createElement("label", { title: "Appends Layer::RNCore at export even on plain RN KBs (bridge-only notes keep Layer::NPBridge)." }, /* @__PURE__ */ React.createElement("input", { id: "anki-always-rncore", type: "checkbox", checked: alwaysStampRnCore, onChange: (e) => setAlwaysStampRnCore(e.target.checked), style: { accentColor: "var(--accent)" } }), "Always stamp Layer::RNCore"), /* @__PURE__ */ React.createElement("span", null, "Export options apply to .txt (and Preview Trap Audit); editable Extra/Tags stay unchanged.")), batch?.outcome && /* @__PURE__ */ React.createElement("p", { role: "status", style: { color: batch.outcome.level === "ok" ? "var(--accent-green)" : "var(--accent-warm)" } }, batch.outcome.label, batch.truncated ? " \xB7 response truncated" : "", batch.chunkIssues?.length ? " \xB7 " + batch.chunkIssues.length + " chunk(s) failed or returned no note records" : "", ". Original responses remain in batch diagnostics."), batch && !current && /* @__PURE__ */ React.createElement("p", { role: "alert", style: { color: "var(--accent-warm)" } }, "These notes belong to an earlier Knowledge Base. Generate a new batch to restore source links, coverage, and export."), current && /* @__PURE__ */ React.createElement("div", { style: { marginBottom: 12, padding: "10px 12px", borderRadius: 8, border: "1px solid " + (coverage.uncovered.length ? "var(--error-border)" : "var(--success-border)"), background: coverage.uncovered.length ? "var(--error-bg)" : "var(--success-bg)" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, fontWeight: 600, color: coverage.uncovered.length ? "var(--accent-red)" : "var(--accent-green)" } }, "Facts linked to kept notes: ", coverage.coveredCount, "/", coverage.total, " (all tiers)", liveLint > 0 && /* @__PURE__ */ React.createElement("span", { style: { color: "var(--accent-warm)", marginLeft: 8 } }, "\xB7 ", liveLint, " lint issue", liveLint > 1 ? "s" : ""), liveAbbrev > 0 && /* @__PURE__ */ React.createElement("span", { style: { color: "var(--accent-warm)", marginLeft: 8 }, title: "Error-prone dose abbreviations \u2014 exportable, but fix the transcription first" }, "\xB7 ", liveAbbrev, " unsafe abbreviation", liveAbbrev > 1 ? "s" : "")), coverage.uncovered.length > 0 && /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", style: { padding: "3px 10px", fontSize: 12 }, "aria-expanded": showUncovered, onClick: () => setShowUncovered((s) => !s) }, showUncovered ? "Hide" : "Show", " ", coverage.uncovered.length, " uncovered")), showUncovered && coverage.uncovered.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 8, maxHeight: 180, overflowY: "auto", background: "var(--bg-deep)", border: "1px solid var(--border)", borderRadius: 6, padding: 8 } }, coverage.uncovered.map((f) => /* @__PURE__ */ React.createElement("div", { key: f.id, style: { fontSize: 12, fontFamily: "var(--font-mono)", lineHeight: 1.5, marginBottom: 4, color: "var(--text-dim)", display: "flex", gap: 6, alignItems: "baseline", flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(FactTag, { factId: f.id }), /* @__PURE__ */ React.createElement("span", null, f.condition, " \xB7 T", f.tier, " \xB7 ", f.bucket, " \u2014 ", f.text))))), /* @__PURE__ */ React.createElement(Panel, { title: "Review filters", className: "flat" }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 10, flexWrap: "wrap", alignItems: "center" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: "var(--text-dim)", fontWeight: 500 } }, "TIERS:"), ["1", "2", "3"].map((t) => /* @__PURE__ */ React.createElement("button", { key: t, "aria-pressed": tierFilter === t, className: `tier-btn t${t} ${tierFilter === t ? "active" : ""}`, onClick: () => {
@@ -23321,6 +23528,11 @@ function NCLEXExtractor() {
   const exportTxt = () => downloadBlob(new Blob([nclexFormatExportTxt(filtered, runSummary)], { type: "text/plain" }), "nclex_questions.txt");
   const nclexToMd = () => nclexFormatExportMd(filtered, runSummary);
   const exportMd = () => downloadBlob(new Blob([nclexToMd()], { type: "text/markdown" }), "nclex_questions.md");
+  const exportJson = () => downloadBlob(new Blob([nclexFormatExportJson(filtered, runSummary)], { type: "application/json" }), "nclex_questions.json");
+  const exportNclexProJson = () => {
+    const name = files.length === 1 ? files[0].name.replace(/\.[^.]+$/, "") : "Extracted NCLEX Review Questions";
+    nclexProDownloadJson(nclexProConvertExtractedQuestions(filtered, { setName: name }), "NCLEX-Pro-Sync-Extracted.json");
+  };
   const copyAll = () => copyText(nclexToMd());
   const exportPdf = () => exportAsPdf(nclexToMd(), "NCLEX Practice Questions", `${filtered.length} questions`);
   const isProcessing = status === "processing";
@@ -23358,7 +23570,7 @@ function NCLEXExtractor() {
     error && /* @__PURE__ */ React.createElement("div", { className: "error-banner" }, /* @__PURE__ */ React.createElement("span", null, "\u274C"), error),
     runSummary && runSummary.status !== "complete" && !isProcessing && /* @__PURE__ */ React.createElement("div", { className: runSummary.status === "failed" ? "error-banner" : "tip-banner" }, /* @__PURE__ */ React.createElement("span", null, "\u26A0"), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("strong", null, runSummary.label, ":"), " ", runSummary.detail, " Exports carry this status.")),
     (isProcessing || log.length > 0) && /* @__PURE__ */ React.createElement(RunStatus, { label: "Question extraction", value: progress.current, max: progress.total || 1, caption: isProcessing ? mode === "split" ? `Batch ${progress.current}/${progress.total}` : `Chunk ${progress.current}/${progress.total}` : "Done", detail: questions.length + " question(s) so far" }, /* @__PURE__ */ React.createElement("details", { className: "disclose", style: { marginBottom: 0 } }, /* @__PURE__ */ React.createElement("summary", null, "Extraction log", /* @__PURE__ */ React.createElement("span", { className: "disclose-note" }, log.length, " line(s)")), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "log-stream" }, log.map((l, i) => /* @__PURE__ */ React.createElement("div", { key: i }, l)))))),
-    questions.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(ResultsHead, { title: "Practice questions", count: /* @__PURE__ */ React.createElement(React.Fragment, null, "Showing ", /* @__PURE__ */ React.createElement("b", null, filtered.length), " of ", questions.length) }, /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: copyAll }, "\u{1F4CB} Copy"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: exportMd }, "\u2B07 .md"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: exportTxt }, "\u{1F4DD} .txt"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: exportPdf }, "\u{1F5A8} PDF")), /* @__PURE__ */ React.createElement(Panel, { title: "Filter", className: "flat" }, /* @__PURE__ */ React.createElement("div", { className: "form-grid" }, /* @__PURE__ */ React.createElement("div", { className: "sb-field" }, /* @__PURE__ */ React.createElement("label", { htmlFor: "extract-strategy" }, "Filter by Strategy"), /* @__PURE__ */ React.createElement("select", { id: "extract-strategy", value: filterStrategy, onChange: (e) => setFilterStrategy(e.target.value) }, /* @__PURE__ */ React.createElement("option", { value: "" }, "All (", allStrategies.length, ")"), allStrategies.map((s) => /* @__PURE__ */ React.createElement("option", { key: s, value: s }, s)))), /* @__PURE__ */ React.createElement("div", { className: "sb-field" }, /* @__PURE__ */ React.createElement("label", { htmlFor: "extract-search" }, "Search Disease/Keyword"), /* @__PURE__ */ React.createElement("input", { id: "extract-search", type: "text", placeholder: "e.g. Heart Failure", value: filterDisease, onChange: (e) => setFilterDisease(e.target.value) }))), (filterStrategy || filterDisease) && /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", style: { padding: "3px 8px", fontSize: 12 }, onClick: () => {
+    questions.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(ResultsHead, { title: "Practice questions", count: /* @__PURE__ */ React.createElement(React.Fragment, null, "Showing ", /* @__PURE__ */ React.createElement("b", null, filtered.length), " of ", questions.length) }, /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: copyAll }, "\u{1F4CB} Copy"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: exportMd }, "\u2B07 .md"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: exportTxt }, "\u{1F4DD} .txt"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: exportJson }, "\u2B07 .json"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: exportNclexProJson }, "\u2B07 NCLEX Pro .json"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: exportPdf }, "\u{1F5A8} PDF")), /* @__PURE__ */ React.createElement(Panel, { title: "Filter", className: "flat" }, /* @__PURE__ */ React.createElement("div", { className: "form-grid" }, /* @__PURE__ */ React.createElement("div", { className: "sb-field" }, /* @__PURE__ */ React.createElement("label", { htmlFor: "extract-strategy" }, "Filter by Strategy"), /* @__PURE__ */ React.createElement("select", { id: "extract-strategy", value: filterStrategy, onChange: (e) => setFilterStrategy(e.target.value) }, /* @__PURE__ */ React.createElement("option", { value: "" }, "All (", allStrategies.length, ")"), allStrategies.map((s) => /* @__PURE__ */ React.createElement("option", { key: s, value: s }, s)))), /* @__PURE__ */ React.createElement("div", { className: "sb-field" }, /* @__PURE__ */ React.createElement("label", { htmlFor: "extract-search" }, "Search Disease/Keyword"), /* @__PURE__ */ React.createElement("input", { id: "extract-search", type: "text", placeholder: "e.g. Heart Failure", value: filterDisease, onChange: (e) => setFilterDisease(e.target.value) }))), (filterStrategy || filterDisease) && /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", style: { padding: "3px 8px", fontSize: 12 }, onClick: () => {
       setFilterStrategy("");
       setFilterDisease("");
     } }, "Clear filters")), filtered.map((q, i) => /* @__PURE__ */ React.createElement(NCLEXQuestionCard, { key: q.id || i, q, index: i }))),
@@ -23692,7 +23904,7 @@ function NCLEXGenerator() {
     (busy || trackers.length > 0) && /* @__PURE__ */ React.createElement(RunStatus, { label: "NCLEX question generation", value: prog, detail: /* @__PURE__ */ React.createElement(React.Fragment, null, busy ? "Generating\u2026" : "Complete", liveKB > 0 && /* @__PURE__ */ React.createElement("span", null, " \xB7 receiving ", liveKB, " KB")) }, /* @__PURE__ */ React.createElement("div", { style: { marginTop: 8 } }, trackers.map((t) => /* @__PURE__ */ React.createElement("div", { className: "chunk-item", key: t.id }, /* @__PURE__ */ React.createElement("div", { className: "chunk-dot " + t.status }, t.status === "done" ? "\u2713" : t.status === "error" ? "!" : ""), /* @__PURE__ */ React.createElement("span", { style: { flex: 1, fontWeight: 500 } }, t.name), t.q > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--accent-green)" } }, t.q, " Q"), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--text-dim)", textTransform: "uppercase" } }, t.status))))),
     logs.length > 0 && /* @__PURE__ */ React.createElement(Disclose, { summary: "Generation log", open: logs.some((l) => l.t === "err"), note: logs.length + " line(s)" + (logs.filter((l) => l.t === "err").length ? " \xB7 " + logs.filter((l) => l.t === "err").length + " error(s)" : "") }, /* @__PURE__ */ React.createElement("div", { className: "log-stream" }, logs.map((l, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { color: l.t === "err" ? "var(--accent-red)" : l.t === "ok" ? "var(--accent-green)" : l.t === "warn" ? "var(--accent-warm)" : "var(--text-dim)" } }, l.msg)))),
     /* @__PURE__ */ React.createElement(NgCoveragePanel, { coverage, showUncov, setShowUncov, FactTagComp: FactTag }),
-    ws.count > 0 && /* @__PURE__ */ React.createElement(NgWorksheetPanel, { ws, totalConcepts, view, setView, wsMd, workMd, syncState, diagnosticsAtEnd: ngDiagnosticsAtEnd, setDiagnosticsAtEnd: setNgDiagnosticsAtEnd, onSync: () => nclexProRunUiSync(buildNclexProWs, cfg.nclexProPass, setSyncState, "Q(s)", cfg.nclexProUrl), onExportJson: () => nclexProDownloadJson(buildNclexProWs(), "NCLEX-Pro-Sync-Questions.json") }),
+    ws.count > 0 && /* @__PURE__ */ React.createElement(NgWorksheetPanel, { ws, totalConcepts, view, setView, wsMd, workMd, syncState, diagnosticsAtEnd: ngDiagnosticsAtEnd, setDiagnosticsAtEnd: setNgDiagnosticsAtEnd, onSync: () => nclexProRunUiSync(buildNclexProWs, cfg.nclexProPass, setSyncState, "Q(s)", cfg.nclexProUrl), onExportRawJson: () => downloadBlob(new Blob([ngWorksheetExportJson(ws, batches, K.knowledgeBase)], { type: "application/json" }), "NCLEX-Practice-Questions.json"), onExportJson: () => nclexProDownloadJson(buildNclexProWs(), "NCLEX-Pro-Sync-Questions.json") }),
     !ws.count && !busy && /* @__PURE__ */ React.createElement(EmptyState, { mark: "\u270E", title: "No questions generated yet", note: "Every question is written from fact IDs in your Knowledge Base and checked back against them, so nothing appears that your sources do not support.", steps: ["Choose which conditions and tiers the questions may draw on.", "Set how many questions you want and how large each batch is.", "Generate \u2014 questions first, then one answer key, with the grounding evidence beside it."] })
   ));
 }
@@ -23997,7 +24209,7 @@ function CaseStudyGenerator() {
     casePacket.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12, padding: "10px 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-card-alt)" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, fontWeight: 600, color: "var(--text-bright)" } }, "\u{1F4DA} Case Packet (", casePacket.length, " ", casePacket.length === 1 ? "case saved \u2014 generate more to print a booklet" : "cases in packet", ")"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" } }, casePacket.length > 1 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { role: "group", "aria-label": "Packet print order", style: { display: "inline-flex", gap: 4 } }, [["booklet", "Booklet (Worksheets \u2192 Keys)", "All student worksheets first, followed by all answer keys at the back"], ["paired", "Paired (Case \u2192 Key)", "Each case worksheet immediately followed by its answer key"]].map(([ly, lbl, hint]) => {
       const active = packetLayout === ly;
       return /* @__PURE__ */ React.createElement("button", { key: ly, type: "button", className: "btn-secondary", "aria-pressed": active, title: hint, style: { padding: "2px 8px", fontSize: 11, borderColor: active ? "var(--accent)" : void 0, color: active ? "var(--accent)" : void 0, background: active ? "rgba(99,179,237,.12)" : void 0 }, onClick: () => setPacketLayout(ly) }, lbl);
-    })), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", style: { padding: "3px 9px", fontSize: 11.5 }, onClick: () => exportAsPdf(buildPacketPrintMd(), "Clinical Case Study Packet (" + casePacket.length + " Cases)", packetSubtitle) }, "\u{1F5A8} Packet PDF (", casePacket.length, ")"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", style: { padding: "3px 9px", fontSize: 11.5 }, onClick: () => exportAsMd(buildPacketMd(), "LATTE-Case-Packet-" + casePacket.length + "-Cases.md") }, "\u2B07 Packet .md"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", style: { padding: "3px 9px", fontSize: 11.5 }, onClick: () => downloadBlob(new Blob([casePacketJsonExport(casePacket, K.knowledgeBase)], { type: "application/json" }), "LATTE-Case-Packet-" + casePacket.length + "-Cases.json") }, "\u2B07 Packet .json"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", disabled: syncState.busy, style: { padding: "3px 9px", fontSize: 11.5 }, onClick: () => syncCaseToNclexPro(true) }, syncState.busy ? "\u27F3 Syncing\u2026" : "\u2601 Sync Packet (" + casePacket.length + ")")), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", disabled: isBusy, style: { padding: "3px 9px", fontSize: 11.5 }, onClick: clearPacket }, "Clear packet"))), (casePacket.length > 0 || caseStudy) && /* @__PURE__ */ React.createElement(CaseExportLayoutBar, { factCategoryPlacement, setFactCategoryPlacement, diagnosticsPlacement, setDiagnosticsPlacement }), /* @__PURE__ */ React.createElement("div", { role: "group", "aria-label": "Session case packet", style: { display: "flex", gap: 6, flexWrap: "wrap" } }, packetMeta.map(({ p, badge, badgeColor, label }, idx) => {
+    })), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", style: { padding: "3px 9px", fontSize: 11.5 }, onClick: () => exportAsPdf(buildPacketPrintMd(), "Clinical Case Study Packet (" + casePacket.length + " Cases)", packetSubtitle) }, "\u{1F5A8} Packet PDF (", casePacket.length, ")"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", style: { padding: "3px 9px", fontSize: 11.5 }, onClick: () => exportAsMd(buildPacketMd(), "LATTE-Case-Packet-" + casePacket.length + "-Cases.md") }, "\u2B07 Packet .md"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", style: { padding: "3px 9px", fontSize: 11.5 }, onClick: () => downloadBlob(new Blob([casePacketJsonExport(casePacket, K.knowledgeBase)], { type: "application/json" }), "LATTE-Case-Packet-" + casePacket.length + "-Cases.json") }, "\u2B07 Packet .json"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", style: { padding: "3px 9px", fontSize: 11.5 }, onClick: () => nclexProDownloadJson(nclexProConvertCasePacket(casePacket, K.knowledgeBase), "NCLEX-Pro-Sync-Case-Packet.json") }, "\u2B07 Packet NCLEX Pro .json"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", disabled: syncState.busy, style: { padding: "3px 9px", fontSize: 11.5 }, onClick: () => syncCaseToNclexPro(true) }, syncState.busy ? "\u27F3 Syncing\u2026" : "\u2601 Sync Packet (" + casePacket.length + ")")), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", disabled: isBusy, style: { padding: "3px 9px", fontSize: 11.5 }, onClick: clearPacket }, "Clear packet"))), (casePacket.length > 0 || caseStudy) && /* @__PURE__ */ React.createElement(CaseExportLayoutBar, { factCategoryPlacement, setFactCategoryPlacement, diagnosticsPlacement, setDiagnosticsPlacement }), /* @__PURE__ */ React.createElement("div", { role: "group", "aria-label": "Session case packet", style: { display: "flex", gap: 6, flexWrap: "wrap" } }, packetMeta.map(({ p, badge, badgeColor, label }, idx) => {
       const active = activePacketId === p.id;
       return /* @__PURE__ */ React.createElement("div", { key: p.id, style: { display: "inline-flex", alignItems: "center" } }, /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", "aria-pressed": active, disabled: isBusy, onClick: () => selectPacketEntry(p), style: { padding: "3px 8px", fontSize: 11.5, borderTopRightRadius: 0, borderBottomRightRadius: 0, borderColor: active ? "var(--accent)" : void 0, color: active ? "var(--accent)" : void 0, background: active ? "rgba(99,179,237,.12)" : void 0 } }, /* @__PURE__ */ React.createElement("span", { style: { color: badgeColor, marginRight: 4 } }, badge), idx + 1, ". ", label), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-secondary", "aria-label": "Remove case " + (idx + 1) + " from packet", disabled: isBusy, onClick: () => removePacketEntry(p.id), style: { padding: "3px 6px", fontSize: 11, borderLeft: 0, borderTopLeftRadius: 0, borderBottomLeftRadius: 0, color: "var(--text-dim)" } }, "\u2715"));
     }))),
@@ -24008,7 +24220,7 @@ function CaseStudyGenerator() {
       const mark = r.status === "FAIL" ? "\u2715" : r.status === "REPAIRED" ? "\u27F3" : r.status === "REVIEW" ? "?" : r.status === "PASS" ? "\u2713" : "\u2013";
       return /* @__PURE__ */ React.createElement("div", { key: r.key, style: { fontSize: 12, fontFamily: "var(--font-mono)", lineHeight: 1.6 } }, /* @__PURE__ */ React.createElement("span", { style: { color: c } }, mark, " ", r.label, " \u2014 ", r.status, r.criterion ? ": " + r.criterion : "", r.detail && r.status !== "PASS" ? ": " + r.detail : "", r.repairAttempt ? " \xB7 Repair attempt: " + r.repairAttempt : ""), (r.warns || []).map((w, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { color: "var(--text-dim)", paddingLeft: 14 } }, "\u26A0 ", w.criterion, ": ", w.detail)));
     })), auditTotals.accuracyFails > 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: "var(--accent-red)", marginTop: 8, lineHeight: 1.5, paddingTop: 8, borderTop: "1px solid var(--border)" } }, auditTotals.accuracyFails, " item(s) failed on ", /* @__PURE__ */ React.createElement("b", null, "answer accuracy"), " and were deliberately ", /* @__PURE__ */ React.createElement("b", null, "not"), " auto-repaired. This is the only criterion where the reviewer overrules a keyed answer with no reference standard, and an automated rewrite could replace a correct answer with a wrong one. Check these by hand against your source.")),
-    caseStudy && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(ResultsHead, { title: caseStudy.title || "Case Study", count: caseStudy.condition }, /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", "aria-pressed": view === "case", onClick: () => setView("case"), style: view === "case" ? { borderColor: "var(--accent)", color: "var(--accent)" } : {} }, "\u{1FA7A} Case"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", "aria-pressed": view === "json", onClick: () => setView("json"), style: view === "json" ? { borderColor: "var(--accent)", color: "var(--accent)" } : {} }, "{ }", " JSON"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: () => copyText(view === "json" ? artifactJsonExport(caseStudy, exportNotice, issues, auditRows) : buildCaseMd()) }, "\u{1F4CB} Copy"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: () => exportAsMd(buildCaseMd(), "LATTE-Case-Study.md") }, "\u2B07 .md"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: () => exportAsPdf(buildCasePrintMd(), caseStudy.title || "Case Study", caseStudy.condition || "") }, "\u{1F5A8} PDF"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", disabled: syncState.busy, onClick: () => syncCaseToNclexPro(false) }, syncState.busy ? "\u27F3 Syncing\u2026" : "\u2601 Sync to NCLEX Pro"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: () => nclexProDownloadJson(nclexProConvertCaseStudy(caseStudy, K.knowledgeBase), "NCLEX-Pro-Sync-Case.json") }, "\u2B07 NCLEX Pro .json")), !casePacket.length && /* @__PURE__ */ React.createElement(CaseExportLayoutBar, { factCategoryPlacement, setFactCategoryPlacement, diagnosticsPlacement, setDiagnosticsPlacement }), /* @__PURE__ */ React.createElement(NclexProSyncBanner, { state: syncState }), /* @__PURE__ */ React.createElement("div", { className: "output-container" }, /* @__PURE__ */ React.createElement("div", { className: "output-body" }, view === "json" && /* @__PURE__ */ React.createElement("pre", { style: { whiteSpace: "pre-wrap", fontFamily: "var(--font-mono)", fontSize: 12, lineHeight: 1.55, color: "var(--text)", margin: 0 } }, JSON.stringify(caseStudy, null, 2)), /* @__PURE__ */ React.createElement("div", { style: { display: view === "case" ? "block" : "none" } }, /* @__PURE__ */ React.createElement(CaseRenderer, { key: activePacketId || "single", caseStudy })), view === "case" && factCategoryPlacement !== "off" && /* @__PURE__ */ React.createElement(CaseUsedCategoriesCard, { caseStudy, factIndex: activeFactIndex, FactTagComp: FactTag })))),
+    caseStudy && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(ResultsHead, { title: caseStudy.title || "Case Study", count: caseStudy.condition }, /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", "aria-pressed": view === "case", onClick: () => setView("case"), style: view === "case" ? { borderColor: "var(--accent)", color: "var(--accent)" } : {} }, "\u{1FA7A} Case"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", "aria-pressed": view === "json", onClick: () => setView("json"), style: view === "json" ? { borderColor: "var(--accent)", color: "var(--accent)" } : {} }, "{ }", " JSON"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: () => copyText(view === "json" ? artifactJsonExport(caseStudy, exportNotice, issues, auditRows) : buildCaseMd()) }, "\u{1F4CB} Copy"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: () => exportAsMd(buildCaseMd(), "LATTE-Case-Study.md") }, "\u2B07 .md"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: () => downloadBlob(new Blob([artifactJsonExport(caseStudy, exportNotice, issues, auditRows)], { type: "application/json" }), "LATTE-Case-Study.json") }, "\u2B07 .json"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: () => exportAsPdf(buildCasePrintMd(), caseStudy.title || "Case Study", caseStudy.condition || "") }, "\u{1F5A8} PDF"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", disabled: syncState.busy, onClick: () => syncCaseToNclexPro(false) }, syncState.busy ? "\u27F3 Syncing\u2026" : "\u2601 Sync to NCLEX Pro"), /* @__PURE__ */ React.createElement("button", { className: "btn-secondary", onClick: () => nclexProDownloadJson(nclexProConvertCaseStudy(caseStudy, K.knowledgeBase), "NCLEX-Pro-Sync-Case.json") }, "\u2B07 NCLEX Pro .json")), !casePacket.length && /* @__PURE__ */ React.createElement(CaseExportLayoutBar, { factCategoryPlacement, setFactCategoryPlacement, diagnosticsPlacement, setDiagnosticsPlacement }), /* @__PURE__ */ React.createElement(NclexProSyncBanner, { state: syncState }), /* @__PURE__ */ React.createElement("div", { className: "output-container" }, /* @__PURE__ */ React.createElement("div", { className: "output-body" }, view === "json" && /* @__PURE__ */ React.createElement("pre", { style: { whiteSpace: "pre-wrap", fontFamily: "var(--font-mono)", fontSize: 12, lineHeight: 1.55, color: "var(--text)", margin: 0 } }, JSON.stringify(caseStudy, null, 2)), /* @__PURE__ */ React.createElement("div", { style: { display: view === "case" ? "block" : "none" } }, /* @__PURE__ */ React.createElement(CaseRenderer, { key: activePacketId || "single", caseStudy })), view === "case" && factCategoryPlacement !== "off" && /* @__PURE__ */ React.createElement(CaseUsedCategoriesCard, { caseStudy, factIndex: activeFactIndex, FactTagComp: FactTag })))),
     !caseStudy && !isBusy && conditions.length > 0 && /* @__PURE__ */ React.createElement(EmptyState, { mark: "\u271A", title: "No case generated yet", note: "An unfolding case presents a patient one stage at a time. Every clinical value, answer and rationale is checked against real fact IDs in code before the case renders.", steps: ["Pick a condition, Giddens Concept, or batch queue of conditions and which fact tiers the case may use.", "Choose how many stages and questions per stage you want.", "Generate \u2014 answers stay hidden until revealed, and completed cases collect in your Case Packet to print together."] })
   ));
 }

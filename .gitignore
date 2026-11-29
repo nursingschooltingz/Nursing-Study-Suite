@@ -35,6 +35,7 @@ LATTE-Study-View*.md
 LATTE-Case-Study*.md
 NCLEX-Practice-Questions*.md
 NCLEX-Practice-Questions*.txt
+NCLEX-Practice-Questions*.json
 NCLEX-Audit-Trail*.md
 NCLEX-Audit-Trail*.txt
 priority-analysis*.md
@@ -47,9 +48,11 @@ anki-batch-diagnostics*.json
 # v18.0 (review M31): current export names. Each carries course or publisher content.
 nclex_questions*.md
 nclex_questions*.txt
+nclex_questions*.json
 *_anki*.txt
 nclex_images_anki_transcripts*.json
 latte_anki_import*.txt
+latte_anki_notes*.json
 gizmo_import*.txt
 *_gizmo.txt
 anki-source-*.json

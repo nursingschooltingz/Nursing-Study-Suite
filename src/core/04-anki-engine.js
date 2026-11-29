@@ -1393,6 +1393,41 @@ function ankiExportText(cards,batch,current,tier,html,references,trapAudit=false
   }).join('\n');
   return (html?'#separator:Pipe\n#html:true\n#notetype:Cloze\n#tags column:3\n':'')+body;
 }
+// v24.0: structured raw JSON export for Anki cloze notes preserving factIds, sourcePointers, tags, and optional 4-Pillar Trap Audit.
+function ankiExportJson(cards,batch,current,tier,references=false,trapAudit=false,exportTags=null){
+  const kept=ankiSelection(cards,current,tier).kept;
+  if(!kept.length)return '';
+  const notes=kept.map((c,i)=>{
+    const tagsStr=exportTags&&typeof ankiComposeExportTags==='function'?ankiComposeExportTags(c,batch,current,exportTags):String(c.tags||'');
+    const tags=tagsStr.split(/\s+/).filter(Boolean);
+    const tierM=tagsStr.match(/\bTier::([123])\b/i);
+    const parsed=parseAnkiClozes(c.text);
+    const audit=trapAudit&&typeof ankiCardTrapAudit==='function'?ankiCardTrapAudit(c,batch,current):null;
+    const rec={
+      id:c.id||('anki-note-'+(i+1)),
+      tier:tierM?tierM[1]:'1',
+      text:String(c.text||''),
+      extra:String(c.extra||''),
+      tags,
+      clozeCount:parsed.indices.length,
+      factIds:Array.isArray(c.factIds)?c.factIds.slice():[],
+    };
+    if(references&&typeof ankiSourcePointers==='function'){
+      rec.sourcePointers=ankiSourcePointers(c,batch,current);
+    }
+    if(audit&&audit.lines&&audit.lines.length){
+      rec.trapAudit={condition:audit.condition,lines:audit.lines};
+    }
+    return rec;
+  });
+  return JSON.stringify({
+    format:'latte-anki-notes-v1',
+    exportedAt:new Date().toISOString(),
+    tier:tier||'all',
+    count:notes.length,
+    notes,
+  },null,2);
+}
 // v16.0: actual review fronts can reveal an answer in another cloze or plain text.
 // Match complete literal tokens only; do not erase case, punctuation, units or signs.
 // v16.3: range connector equivalence can expose an answer while units and comparators still matter.

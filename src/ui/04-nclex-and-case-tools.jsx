@@ -90,6 +90,8 @@ function NCLEXExtractor(){
   const exportTxt=()=>downloadBlob(new Blob([nclexFormatExportTxt(filtered,runSummary)],{type:'text/plain'}),'nclex_questions.txt');
   const nclexToMd=()=>nclexFormatExportMd(filtered,runSummary);
   const exportMd=()=>downloadBlob(new Blob([nclexToMd()],{type:'text/markdown'}),'nclex_questions.md');
+  const exportJson=()=>downloadBlob(new Blob([nclexFormatExportJson(filtered,runSummary)],{type:'application/json'}),'nclex_questions.json');
+  const exportNclexProJson=()=>{const name=files.length===1?files[0].name.replace(/\.[^.]+$/,''):'Extracted NCLEX Review Questions';nclexProDownloadJson(nclexProConvertExtractedQuestions(filtered,{setName:name}),'NCLEX-Pro-Sync-Extracted.json');};
   const copyAll=()=>copyText(nclexToMd()); // v15: shared helper with textarea fallback
   const exportPdf=()=>exportAsPdf(nclexToMd(),'NCLEX Practice Questions',`${filtered.length} questions`);
 
@@ -179,7 +181,7 @@ function NCLEXExtractor(){
     </RunStatus>}
     {questions.length>0&&<>
       <ResultsHead title="Practice questions" count={<>Showing <b>{filtered.length}</b> of {questions.length}</>}>
-        <button className="btn-secondary" onClick={copyAll}>📋 Copy</button><button className="btn-secondary" onClick={exportMd}>⬇ .md</button><button className="btn-secondary" onClick={exportTxt}>📝 .txt</button><button className="btn-secondary" onClick={exportPdf}>🖨 PDF</button>
+        <button className="btn-secondary" onClick={copyAll}>📋 Copy</button><button className="btn-secondary" onClick={exportMd}>⬇ .md</button><button className="btn-secondary" onClick={exportTxt}>📝 .txt</button><button className="btn-secondary" onClick={exportJson}>⬇ .json</button><button className="btn-secondary" onClick={exportNclexProJson}>⬇ NCLEX Pro .json</button><button className="btn-secondary" onClick={exportPdf}>🖨 PDF</button>
       </ResultsHead>
       <Panel title="Filter" className="flat">
         <div className="form-grid">
@@ -612,7 +614,7 @@ function NCLEXGenerator(){
       </div>
     </Disclose>}
       <NgCoveragePanel coverage={coverage} showUncov={showUncov} setShowUncov={setShowUncov} FactTagComp={FactTag}/>
-    {ws.count>0&&<NgWorksheetPanel ws={ws} totalConcepts={totalConcepts} view={view} setView={setView} wsMd={wsMd} workMd={workMd} syncState={syncState} diagnosticsAtEnd={ngDiagnosticsAtEnd} setDiagnosticsAtEnd={setNgDiagnosticsAtEnd} onSync={()=>nclexProRunUiSync(buildNclexProWs,cfg.nclexProPass,setSyncState,'Q(s)',cfg.nclexProUrl)} onExportJson={()=>nclexProDownloadJson(buildNclexProWs(),'NCLEX-Pro-Sync-Questions.json')}/>}
+    {ws.count>0&&<NgWorksheetPanel ws={ws} totalConcepts={totalConcepts} view={view} setView={setView} wsMd={wsMd} workMd={workMd} syncState={syncState} diagnosticsAtEnd={ngDiagnosticsAtEnd} setDiagnosticsAtEnd={setNgDiagnosticsAtEnd} onSync={()=>nclexProRunUiSync(buildNclexProWs,cfg.nclexProPass,setSyncState,'Q(s)',cfg.nclexProUrl)} onExportRawJson={()=>downloadBlob(new Blob([ngWorksheetExportJson(ws,batches,K.knowledgeBase)],{type:'application/json'}),'NCLEX-Practice-Questions.json')} onExportJson={()=>nclexProDownloadJson(buildNclexProWs(),'NCLEX-Pro-Sync-Questions.json')}/>}
     {!ws.count&&!busy&&<EmptyState mark="✎" title="No questions generated yet" note="Every question is written from fact IDs in your Knowledge Base and checked back against them, so nothing appears that your sources do not support." steps={['Choose which conditions and tiers the questions may draw on.','Set how many questions you want and how large each batch is.','Generate — questions first, then one answer key, with the grounding evidence beside it.']}/>}
     </Workbench></ArtifactSourceCtx.Provider>
   );
@@ -984,6 +986,7 @@ function CaseStudyGenerator(){
             <button type="button" className="btn-secondary" style={{padding:'3px 9px',fontSize:11.5}} onClick={()=>exportAsPdf(buildPacketPrintMd(),'Clinical Case Study Packet ('+casePacket.length+' Cases)',packetSubtitle)}>🖨 Packet PDF ({casePacket.length})</button>
             <button type="button" className="btn-secondary" style={{padding:'3px 9px',fontSize:11.5}} onClick={()=>exportAsMd(buildPacketMd(),'LATTE-Case-Packet-'+casePacket.length+'-Cases.md')}>⬇ Packet .md</button>
             <button type="button" className="btn-secondary" style={{padding:'3px 9px',fontSize:11.5}} onClick={()=>downloadBlob(new Blob([casePacketJsonExport(casePacket,K.knowledgeBase)],{type:'application/json'}),'LATTE-Case-Packet-'+casePacket.length+'-Cases.json')}>⬇ Packet .json</button>
+            <button type="button" className="btn-secondary" style={{padding:'3px 9px',fontSize:11.5}} onClick={()=>nclexProDownloadJson(nclexProConvertCasePacket(casePacket,K.knowledgeBase),'NCLEX-Pro-Sync-Case-Packet.json')}>⬇ Packet NCLEX Pro .json</button>
             <button type="button" className="btn-secondary" disabled={syncState.busy} style={{padding:'3px 9px',fontSize:11.5}} onClick={()=>syncCaseToNclexPro(true)}>{syncState.busy?'⟳ Syncing…':'☁ Sync Packet ('+casePacket.length+')'}</button>
           </>}
           <button type="button" className="btn-secondary" disabled={isBusy} style={{padding:'3px 9px',fontSize:11.5}} onClick={clearPacket}>Clear packet</button>
@@ -1038,6 +1041,7 @@ function CaseStudyGenerator(){
             <button className="btn-secondary" aria-pressed={view==='json'} onClick={()=>setView('json')} style={view==='json'?{borderColor:'var(--accent)',color:'var(--accent)'}:{}}>{'{ }'} JSON</button>
             <button className="btn-secondary" onClick={()=>copyText(view==='json'?artifactJsonExport(caseStudy,exportNotice,issues,auditRows):buildCaseMd())}>📋 Copy</button>
             <button className="btn-secondary" onClick={()=>exportAsMd(buildCaseMd(),'LATTE-Case-Study.md')}>⬇ .md</button>
+            <button className="btn-secondary" onClick={()=>downloadBlob(new Blob([artifactJsonExport(caseStudy,exportNotice,issues,auditRows)],{type:'application/json'}),'LATTE-Case-Study.json')}>⬇ .json</button>
             <button className="btn-secondary" onClick={()=>exportAsPdf(buildCasePrintMd(),caseStudy.title||'Case Study',caseStudy.condition||'')}>🖨 PDF</button>
             <button className="btn-secondary" disabled={syncState.busy} onClick={()=>syncCaseToNclexPro(false)}>{syncState.busy?'⟳ Syncing…':'☁ Sync to NCLEX Pro'}</button>
             <button className="btn-secondary" onClick={()=>nclexProDownloadJson(nclexProConvertCaseStudy(caseStudy,K.knowledgeBase),'NCLEX-Pro-Sync-Case.json')}>⬇ NCLEX Pro .json</button>

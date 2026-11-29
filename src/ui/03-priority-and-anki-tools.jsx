@@ -409,6 +409,13 @@ function AnkiGenerator(){
     downloadBlob(new Blob([text],{type:'text/plain'}),'latte_anki_import'+(tierFilter!=='all'?'_tier'+tierFilter:'')+'.txt');
   },[cards,batch,current,tierFilter,ankiHeader,includeSources,includeTrapAudit,trapAuditMode,includeSuiteSourceTag,effSuiteSourceTag,alwaysStampRnCore]);
 
+  const exportJson=useCallback(()=>{
+    // v24.0: download structured raw Anki notes JSON (preserving factIds, tags, sourcePointers & trapAudit) alongside NCLEX Pro .json.
+    const exportTags=(includeSuiteSourceTag&&effSuiteSourceTag)||alwaysStampRnCore?{sourceTag:includeSuiteSourceTag?effSuiteSourceTag:'',alwaysRnCore:alwaysStampRnCore}:null;
+    const json=ankiExportJson(cards,batch,current,tierFilter,includeSources,includeTrapAudit,exportTags);if(!json)return;
+    downloadBlob(new Blob([json],{type:'application/json'}),'latte_anki_notes'+(tierFilter!=='all'?'_tier'+tierFilter:'')+'.json');
+  },[cards,batch,current,tierFilter,includeSources,includeTrapAudit,includeSuiteSourceTag,effSuiteSourceTag,alwaysStampRnCore]);
+
   const keptCount=selected.kept.length;
   const trapAuditCount=useMemo(()=>selected.kept.filter(c=>ankiCardTrapAudit(c,batch,current)).length,[selected.kept,batch,current]);
   const liveLint=useMemo(()=>cards.filter(c=>c.lint&&c.lint.length).length,[cards]);
@@ -493,6 +500,7 @@ function AnkiGenerator(){
               {['table','list','preview'].map(v=><button key={v} aria-pressed={view===v} onClick={()=>setView(v)} >{v==='table'?'Table':v==='list'?'List':'Preview'}</button>)}
             </div>
         <button className="btn-primary" onClick={exportTxt} disabled={!keptCount}>⬇ Export .txt</button>
+        <button className="btn-secondary" onClick={exportJson} disabled={!keptCount}>⬇ .json</button>
         {typeof AnkiNclexProSyncButtons==='function'&&<AnkiNclexProSyncButtons kept={selected.kept} keptCount={keptCount} batch={batch} kb={K.knowledgeBase} includeTrapAudit={includeTrapAudit} current={current} passphrase={cfg.nclexProPass} vaultUrl={cfg.nclexProUrl} scopeLabel={[ankiConditionFilter.trim(),!['all','rn-only'].includes(ankiScopeMode)?ankiScopeMode:''].filter(Boolean).join(' · ')} syncState={ankiSyncState} setSyncState={setAnkiSyncState}/>}
       </ResultsHead>
       {typeof NclexProSyncBanner==='function'&&<NclexProSyncBanner state={ankiSyncState}/>}

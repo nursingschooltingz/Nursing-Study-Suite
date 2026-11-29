@@ -320,6 +320,144 @@ function nclexProConvertWorksheet(ws,batches,kb,opts={}){
   }
   return{set:{setId,name:setName,kind:'worksheet',createdAt,updatedAt:createdAt,count:items.length,kbKey:km.kbKey||undefined,course:metaCourse||undefined,exam:metaExam||undefined,examKey:km.examKey||undefined},items,skipped};
 }
+// v24.0: clean raw structured JSON export for NCLEX Generator worksheets (preserves id, stem, options, answer, per-option rationales, strategy, factIds, and audit status for clinical review).
+function ngWorksheetExportJson(ws,batches,kb){
+  const km=nclexProKbMeta(kb);
+  const qBlocks=ngSplitNumbered((ws&&Array.isArray(ws.questions)?ws.questions:[]).join('\n\n'));
+  const aBlocks=ngSplitNumbered((ws&&Array.isArray(ws.answers)?ws.answers:[]).join('\n\n'));
+  const keyMap=new Map(aBlocks.map(b=>[b.num,ngParseKeyItem(b)]));
+  const qFactMap=new Map();
+  let cumNum=0;
+  for(const b of (Array.isArray(batches)?batches:[])){
+    if(!b)continue;
+    const cMap=new Map();
+    for(const line of String(b.p1||'').split(/\r?\n/)){
+      const cm=line.match(/^\s*(C\d+)\b/i);
+      if(!cm)continue;
+      const fids=[...line.matchAll(/\bfact-\d+\b/gi)].map(m=>m[0].toLowerCase());
+      if(fids.length)cMap.set(cm[1].toUpperCase(),fids);
+    }
+    const bQs=ngSplitNumbered(b.p3||''),bKs=new Map(ngSplitNumbered(b.p4||'').map(x=>[x.num,x.text||'']));
+    const p2Lines=String(b.p2||'').split(/\r?\n/);
+    for(const bq of bQs){
+      cumNum++;
+      const kTxt=bKs.get(bq.num)||'';
+      const p2Hit=p2Lines.filter(l=>new RegExp('^\\s*Q?'+bq.num+'\\b','i').test(l)).join(' ');
+      const blob=bq.text+'\n'+kTxt+'\n'+p2Hit;
+      const ids=new Set([...blob.matchAll(/\bfact-\d+\b/gi)].map(m=>m[0].toLowerCase()));
+      for(const cm of blob.matchAll(/\bC(\d+)\b/gi)){
+        const mapped=cMap.get('C'+cm[1]);
+        if(mapped)for(const fid of mapped)ids.add(fid);
+      }
+      if(ids.size)qFactMap.set(cumNum,[...ids]);
+    }
+  }
+  const questions=qBlocks.map(qb=>{
+    const parsed=ngParseItem(qb);
+    const key=keyMap.get(qb.num)||null;
+    const stratM=String(key&&key.raw||'').match(/^[ \t]*Strategy:[ \t]*([^\n]+)/im);
+    const inlineIds=[...(String(qb.text||'')+'\n'+String(key&&key.raw||'')).matchAll(/\bfact-\d+\b/gi)].map(m=>m[0].toLowerCase());
+    const fm=km.resolveFactMeta([...(qFactMap.get(qb.num)||[]),...inlineIds]);
+    return {
+      id:'ng-q-'+qb.num,
+      number:qb.num,
+      type:(parsed&&parsed.type)||'MCQ',
+      tier:(key&&key.tier)||fm.tier||1,
+      cjmm:(key&&key.cjmm)||'',
+      stem:(parsed&&parsed.stem)||String(qb.text||''),
+      options:(parsed&&Array.isArray(parsed.options)?parsed.options:[]).map(o=>({label:o.label,text:o.text})),
+      answer:String((key&&key.answer)||''),
+      rationales:(key&&Array.isArray(key.rationales)?key.rationales:[]).map(r=>({label:r.label,kind:r.kind,text:ngRationaleText(r.text)})),
+      rationaleSummary:key?ngRationaleText(key.answerBody||key.answer||''):'',
+      strategy:stratM?stratM[1].trim():'',
+      factIds:fm.factIds,
+      concepts:fm.conceptNames,
+      conditions:fm.conditionNames,
+    };
+  });
+  return JSON.stringify({
+    format:'latte-nclex-worksheet-v1',
+    exportedAt:new Date().toISOString(),
+    metadata:{course:km.course||'',exam:km.exam||'',kbKey:km.kbKey||''},
+    count:questions.length,
+    questions,
+  },null,2);
+}
+// v24.0: convert extracted NCLEXExtractor review-book questions into NCLEX Pro ai-bank sync JSON schema.
+function nclexProConvertExtractedQuestions(filtered,opts={}){
+  const list=Array.isArray(filtered)?filtered:[];
+  const setName=String(opts.setName||'Extracted NCLEX Review Questions').trim();
+  const createdAt=new Date().toISOString();
+  const setId='set_ext_'+nclexProHashId(setName+'|'+createdAt.slice(0,16)).slice(3);
+  const items=[];
+  let skipped=0;
+  for(let i=0;i<list.length;i++){
+    const q=list[i];
+    if(!q||!q.question){skipped++;continue;}
+    const {stem,options}=nclexSplitStemOptions(q.question);
+    const cleanStem=(options.length?stem:String(q.question||'')).trim();
+    if(!cleanStem){skipped++;continue;}
+    const rawAns=String(q.correct_answer||'').trim();
+    const optsArr=options.map(o=>String(o.text||'').trim());
+    const labels=options.map(o=>String(o.label||'').toUpperCase());
+    let t='mcq',cor=0,unit='';
+    if(optsArr.length>=2){
+      const ansTokens=[...new Set((rawAns.toUpperCase().match(/\b([A-H]|[1-8])\b/g)||[]))];
+      const matchedIdxs=[];
+      for(const tok of ansTokens){
+        const idx=labels.indexOf(tok);
+        if(idx>=0&&!matchedIdxs.includes(idx))matchedIdxs.push(idx);
+      }
+      if(!matchedIdxs.length){
+        // Fallback: match numeric 1-based answer against A-H options
+        for(const tok of ansTokens){
+          if(/^[1-8]$/.test(tok)){
+            const idx=parseInt(tok,10)-1;
+            if(idx>=0&&idx<optsArr.length&&!matchedIdxs.includes(idx))matchedIdxs.push(idx);
+          }
+        }
+      }
+      if(!matchedIdxs.length){skipped++;continue;}
+      if(matchedIdxs.length>1||/\bselect\s+all\s+that\s+apply\b/i.test(cleanStem)){
+        t='sata';
+        cor=matchedIdxs.sort((a,b)=>a-b);
+      }else{
+        t='mcq';
+        cor=matchedIdxs[0];
+      }
+    }else if(rawAns){
+      t='fill_blank';
+      const numM=rawAns.match(/(-?\d+(?:\.\d+)?)\s*([a-zA-Z/%][a-zA-Z0-9/% .-]*)?/);
+      cor=numM?numM[1].trim():rawAns;
+      unit=numM&&numM[2]?numM[2].trim():'';
+    }else{
+      skipped++;continue;
+    }
+    const rat=String(q.rationale||'').trim();
+    const tip=[q.priority_nursing_tip,q.test_taking_strategy].filter(Boolean).join(' · ').trim();
+    const isPri=/\b(first|priority|immediately|most important|delegate|assess first)\b/i.test(cleanStem);
+    const conds=Array.isArray(q.diseases_conditions)?q.diseases_conditions.map(x=>String(x||'').trim()).filter(Boolean):[];
+    items.push({
+      aiId:nclexProHashId(setName+'|'+cleanStem+'|'+optsArr.join('|')),
+      setId,setName,t,
+      d:nclexProInferDomain(cleanStem+' '+rat),
+      b:Math.round(((t==='sata'?0.45:0.15)+(isPri?0.25:0))*100)/100,
+      tier:1,
+      clinicalLayer:'rn',
+      stem:cleanStem,
+      opts:optsArr.length?optsArr:undefined,
+      cor,
+      unit:unit||undefined,
+      rat,tip,
+      ref:'✨ Extracted · '+setName+' (Q'+(i+1)+')',
+      cjs:String(q.clinical_judgment_skill||'').trim(),
+      pri:isPri,
+      conceptNames:[],
+      conditionNames:conds,
+    });
+  }
+  return {set:{setId,name:setName,kind:'extracted',createdAt,updatedAt:createdAt,count:items.length},items,skipped};
+}
 
 function nclexProConvertCaseStudy(cs,kb,opts={}){
   if(!cs||!Array.isArray(cs.stages))return{set:null,items:[],skipped:0};
@@ -1578,7 +1716,7 @@ function NclexProWeakTagBridge({idPrefix,mode,kb,passphrase,vaultUrl,unlockedCou
     )
   );
 }
-function NgWorksheetPanel({ws,totalConcepts,view,setView,wsMd,workMd,syncState,onSync,onExportJson,diagnosticsAtEnd=true,setDiagnosticsAtEnd}){
+function NgWorksheetPanel({ws,totalConcepts,view,setView,wsMd,workMd,syncState,onSync,onExportJson,onExportRawJson,diagnosticsAtEnd=true,setDiagnosticsAtEnd}){
   const h=React.createElement;
   const preStyle={whiteSpace:'pre-wrap',fontFamily:'var(--font-mono)',fontSize:12,lineHeight:1.7,color:'var(--text)',background:'transparent',border:'none',padding:0,margin:0};
   return h(React.Fragment,null,
@@ -1588,6 +1726,7 @@ function NgWorksheetPanel({ws,totalConcepts,view,setView,wsMd,workMd,syncState,o
       h('button',{className:'btn-secondary',onClick:()=>copyText(view==='worksheet'?wsMd:workMd)},'📋 Copy'),
       h('button',{className:'btn-secondary',onClick:()=>exportAsMd(view==='worksheet'?wsMd:workMd,view==='worksheet'?'NCLEX-Practice-Questions.md':'NCLEX-Audit-Trail.md')},'⬇ .md'),
       h('button',{className:'btn-secondary',onClick:()=>exportAsTxt(view==='worksheet'?wsMd:workMd,view==='worksheet'?'NCLEX-Practice-Questions.txt':'NCLEX-Audit-Trail.txt')},'⬇ .txt'),
+      typeof onExportRawJson==='function'&&h('button',{className:'btn-secondary',onClick:onExportRawJson},'⬇ .json'),
       h('button',{className:'btn-secondary',onClick:()=>exportAsPdf(view==='worksheet'?wsMd:workMd,view==='worksheet'?'NCLEX Practice Questions':'NCLEX Audit Trail',ws.count+' questions')},'🖨 PDF'),
       h('button',{className:'btn-secondary',disabled:syncState.busy,onClick:onSync},syncState.busy?'⟳ Syncing…':'☁ Sync to NCLEX Pro'),
       h('button',{className:'btn-secondary',onClick:onExportJson},'⬇ NCLEX Pro .json')

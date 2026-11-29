@@ -1,9 +1,9 @@
-const CACHE = 'suite-pwa-9928f76b';
+const CACHE = 'suite-pwa-5b77c205';
 const SHELL_ASSETS = [
   '/index.html',
   '/assets/styles.ee6e5c80.css',
   '/assets/vendor.9f49e276.js',
-  '/assets/app.4dec9b33.js',
+  '/assets/app.04423a7e.js',
   '/assets/pdf.worker.bd888051.mjs',
   '/manifest.webmanifest',
   '/icons/icon.svg',

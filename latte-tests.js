@@ -16,7 +16,7 @@
 'use strict';
 const fs = require('fs');
 const { NAME_CLASH_RE, resolveSuiteFile, extractAnchoredRegex } = require('./tools/repo-checks');
-const EXPECTED_ASSERTIONS = 4261;
+const EXPECTED_ASSERTIONS = 4265;
 
 let file;
 try {
@@ -265,6 +265,8 @@ t('v24.0: JSX is pre-compiled into #suite-app with zero runtime Babel', !S.inclu
     'LATTE-Knowledge-Base-recovery-1.json', 'LATTE-Knowledge-Base-recovery-1-raw.txt',
     'LATTE-Extraction-Diagnostics-2026-10-13.json', 'card-transcripts-2026-10-13.json',
     'anki-source-report-complete.json', 'latte_anki_import.txt', 'latte_anki_import_tier1.txt',
+    'latte_anki_notes.json', 'latte_anki_notes_tier1.json',
+    'nclex_questions.json', 'NCLEX-Practice-Questions.json', 'NCLEX-Pro-Sync-Extracted.json', 'NCLEX-Pro-Sync-Case-Packet.json',
     'Exam1_anki.txt', 'gizmo_import.txt', 'latte_anki_gizmo.txt',
     'NURS_210-Exam_2-Course-Brief.md', 'LATTE-Case-Packet-4-Cases.md', 'LATTE-Case-Packet-4-Cases.json',
     'LATTE-Case-Study.json', 'LATTE-Case-Study-Heart_Failure.json',
