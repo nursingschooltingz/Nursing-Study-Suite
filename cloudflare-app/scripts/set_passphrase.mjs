@@ -243,10 +243,15 @@ async function main() {
     }
   }
 
-  const verifyMeta = await (await fetch(`${workerUrl}/api/meta`, { cache: 'no-store' })).json();
-  const verifyCfg = await fetch(`${workerUrl}/api/config`, { headers: { 'X-Vault-Token': newKeys.authTokenB64 }, cache: 'no-store' });
-  if (!verifyMeta.initialized || !verifyCfg.ok) {
-    throw new Error('Post-setup verification failed.');
+  let verified = false;
+  for (let i = 0; i < 6; i++) {
+    const verifyMeta = await (await fetch(`${workerUrl}/api/meta`, { cache: 'no-store' })).json().catch(() => ({}));
+    const verifyCfg = await fetch(`${workerUrl}/api/config`, { headers: { 'X-Vault-Token': newKeys.authTokenB64 }, cache: 'no-store' });
+    if (verifyMeta.initialized && verifyCfg.ok) { verified = true; break; }
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  if (!verified) {
+    throw new Error('Post-setup verification failed after waiting for edge propagation.');
   }
 
   console.log(`\n✅ Study Suite Encrypted Vault is READY at ${workerUrl}`);
