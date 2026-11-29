@@ -1,0 +1,46 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "nursing-study-suite",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-28",
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/api/*",
+      "/robots.txt",
+      "/",
+      "/index.html",
+      "/sw.js",
+      "/manifest.webmanifest",
+      "/icons/*",
+      "/assets/*"
+    ]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SUITE_VAULT",
+        "class_name": "SuiteVaultDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SuiteVaultDO"]
+    }
+  ]
+}

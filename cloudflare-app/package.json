@@ -1,0 +1,9 @@
+{
+  "name": "nursing-study-suite-cloudflare-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node scripts/test-suite-worker.mjs",
+    "passphrase": "node scripts/set_passphrase.mjs"
+  }
+}
