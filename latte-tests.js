@@ -16,7 +16,7 @@
 'use strict';
 const fs = require('fs');
 const { NAME_CLASH_RE, resolveSuiteFile, extractAnchoredRegex } = require('./tools/repo-checks');
-const EXPECTED_ASSERTIONS = 4265;
+const EXPECTED_ASSERTIONS = 4277;
 
 let file;
 try {
@@ -32,7 +32,7 @@ let S = S_SHIPPED;
 {
   const path = require('path');
   const uiDir = path.join(path.dirname(path.resolve(file)), 'src', 'ui');
-  const uiFiles = ['01-shared-components.jsx', '02-course-and-kb-tools.jsx', '03-priority-and-anki-tools.jsx', '04-nclex-and-case-tools.jsx', '05-app-shell.jsx'];
+  const uiFiles = ['01-shared-components.jsx', '01b-nclex-pro-ui.jsx', '02-course-and-kb-tools.jsx', '03-priority-and-anki-tools.jsx', '04-nclex-and-case-tools.jsx', '05-app-shell.jsx'];
   const appOpen = '<script id="suite-app">\n';
   const appStart = S_SHIPPED.indexOf(appOpen);
   const appEnd = appStart >= 0 ? S_SHIPPED.indexOf('\n</script>', appStart + appOpen.length) : -1;
@@ -2532,7 +2532,7 @@ section('generation input pins and bounded pilot');
   for(const [name,start,end,hash] of inputs){const a=S.indexOf(start,name==='focus block'?S.indexOf('function AnkiGenerator()'):0),b=S.indexOf(end,a);t('generation input matches its approved pin: '+name,a>=0&&b>a&&sha256(S.slice(a,b).trim())===hash);}
   const F=ankiSyntheticFixture(),before=JSON.stringify(F.kb),spec=require('./tools/anki-pilot-spec').makeAnkiPilotSpec(F.kb,S);
   t('pilot planner derives exact call counts from the live chunker',spec.facts===5&&spec.chunkCount===1&&spec.expectedGenerationCalls===1&&spec.maximumAttempts===3);
-  t('pilot planner preserves the recommended model and token contract',spec.model==='gemini-4-hydrogen'&&spec.thinkingLevel==='medium'&&spec.maxOutputTokensPerAttempt===65536&&spec.additionalAuditCalls===0);
+  t('pilot planner preserves the recommended model and token contract',spec.model==='gemini-4-hydrogen'&&spec.thinkingLevel==='medium'&&spec.maxOutputTokensPerAttempt===131072&&spec.additionalAuditCalls===0);
   t('pilot planning does not modify source facts or authorize execution',JSON.stringify(F.kb)===before&&spec.status.startsWith('PLANNED ONLY'));
 }
 
@@ -2882,8 +2882,8 @@ section('v15.14 — clamps, backoff, storage');
     ['NCLEX_INLINE_PROMPT','NCLEX_SPLIT_PROMPT','NCLEX_AI_PAIR_PROMPT','CARD_TRANSCRIBE_PROMPT']
       .every(name => promptDoc.includes('### `' + name + '`')));
   const verifier = fs.readFileSync('verify-repo.js', 'utf8');
-  t('the unified verifier wires prompt hashes, prompt docs, the harness and Babel parse',
-    ['checkFrozenPrompts','checkPromptDoc','runHarness','presets: [\'react\']']
+  t('the unified verifier wires prompt hashes, prompt docs, the harness and AST check',
+    ['checkFrozenPrompts','checkPromptDoc','runHarness','astFreeVarCheck']
       .every(anchor => verifier.includes(anchor)));
 
   section('remediation persistence');

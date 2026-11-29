@@ -19,9 +19,8 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const {
-  BABEL_SHA256,
-  PRIVATE_TOOL_ROOT,
-  verifyBabelIntegrity,
+  transformJsx,
+  astFreeVarCheck,
 } = require('../verify-repo');
 const { redactSecrets, parseMeasurementArgs } = require('./repo-checks');
 const pdfSlicer = require('./pdf-toc-slice');
@@ -112,7 +111,7 @@ module.exports = async function runV2110Phase2RemediationTests(S, t) {
     typeof N2A.n2aAnkiFileText === 'function' &&
     typeof NG.ngAnswerLabels === 'function' &&
     typeof CASE.caseSplitMarkdown === 'function' &&
-    typeof verifyBabelIntegrity === 'function');
+    typeof transformJsx === 'function');
 
   // 2. H1 + H2 — Adversarial ReDoS timing checks (n = 40, < 50 ms each)
   {
@@ -287,17 +286,14 @@ module.exports = async function runV2110Phase2RemediationTests(S, t) {
       S.includes('{redactApiSecrets(this.state.error?.message||String(this.state.error))}'));
   }
 
-  // 7. H22 + M17 — verify-repo.js SHA-256/private cache/no cmd.exe + tightened --out isProtectedFile
+  // 7. H22 + M17 — verify-repo.js zero-scratch local esbuild+acorn verifier + tightened --out isProtectedFile
   {
     const verifySrc = fs.readFileSync(path.resolve(__dirname, '..', 'verify-repo.js'), 'utf8');
-    const activeBabel = process.env.NSS_BABEL_STANDALONE;
-    const realOk = Boolean(activeBabel) && verifyBabelIntegrity(activeBabel) === BABEL_SHA256;
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nss-babel-hash-'));
-    const badBabel = path.join(tmpDir, 'babel.js');
-    fs.writeFileSync(badBabel, '// tampered babel\n', 'utf8');
-    let tamperedRejected = false;
-    try { verifyBabelIntegrity(badBabel); } catch (e) { tamperedRejected = /Babel integrity check failed/i.test(String(e && e.message)); }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    const localVerifierOk = typeof transformJsx === 'function' && typeof astFreeVarCheck === 'function' &&
+      !verifySrc.includes('setup-babel') && !verifySrc.includes('NSS_BABEL_STANDALONE') &&
+      verifySrc.includes("require('acorn')") && verifySrc.includes("require('esbuild')");
+    let jsxOutOk = false;
+    try { jsxOutOk = transformJsx('const el = <div data-ok="1" />;').includes('React.createElement'); } catch {}
 
     const rejectsOut = outPath => {
       try { parseMeasurementArgs(['--out', outPath], 'neia'); return false; }
@@ -308,12 +304,11 @@ module.exports = async function runV2110Phase2RemediationTests(S, t) {
       catch { return false; }
     };
 
-    t('v21.10 Phase 2 (H22 & M17 — Verifier integrity & --out guard): verifies pinned Babel SHA-256, uses user-private cache without cmd.exe, and blocks --out overwrites of tools/, docs/, dotfiles, LICENSE, and repo JSON manifests',
-      realOk &&
-      tamperedRejected &&
-      !PRIVATE_TOOL_ROOT.startsWith(os.tmpdir()) &&
+    t('v21.10 Phase 2 (H22 & M17 — Verifier integrity & --out guard): uses local pinned esbuild+acorn with zero scratch Babel/cmd.exe and blocks --out overwrites of tools/, docs/, dotfiles, LICENSE, and repo JSON manifests',
+      localVerifierOk &&
+      jsxOutOk &&
       !/ComSpec|npm\.cmd/.test(verifySrc) &&
-      verifySrc.includes('npm-cli.js') &&
+      !verifySrc.includes('npm-cli.js') &&
       rejectsOut('tools/fixtures/anki-v166-quality-cases.json') &&
       rejectsOut('.gitignore') &&
       rejectsOut('LICENSE') &&

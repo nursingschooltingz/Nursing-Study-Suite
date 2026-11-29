@@ -304,15 +304,21 @@ function nclexPairQA(qText,aText){
 // missing answers are filled from the model, questions only the model found are appended, and a number whose
 // two texts clearly differ is counted so the log can ask for a numbering check rather than choosing silently.
 function nclexMergePairs(regexPairs,aiRows){
-  // v18.0 (review L19) + v21.10 (Phase 3): parse "Q12"/"#12" string numbers rather than collapsing them to 0.
+  // v18.0 (review L19) + v21.10 (Phase 3) + v24.0: parse "Q12"/"#12" string numbers and assign unique synthetic keys for unnumbered rows (n <= 0) so multiple unnumbered AI-paired questions never collapse onto key 0.
   const parseNum=raw=>{if(typeof raw==='number'&&Number.isFinite(raw))return raw;const s=String(raw||'').trim();if(!s)return 0;if(Number.isFinite(Number(s)))return Number(s);const m=s.match(/^(?:q(?:uestion)?\s*#?\s*|#\s*)(\d+)\b/i);return m?Number(m[1]):0;};
   const byNum=new Map();
-  let filled=0,added=0,collisions=0;
-  for(const p of regexPairs||[])if(p&&p.question)byNum.set(parseNum(p.number),{...p,number:parseNum(p.number)});
+  let filled=0,added=0,collisions=0,unnumKeySeq=0;
+  for(const p of regexPairs||[])if(p&&p.question){
+    const pn=parseNum(p.number);
+    const pk=pn>0?pn:('unnum-'+(++unnumKeySeq));
+    byNum.set(pk,{...p,number:pn});
+  }
   for(const r of aiRows||[]){
     if(!r||!String(r.question||'').trim())continue;
-    const n=parseNum(r.number),prev=byNum.get(n);
-    if(!prev){byNum.set(n,{number:n,question:String(r.question),answer:String(r.answer||''),matched:!!r.answer});added++;continue;}
+    const n=parseNum(r.number);
+    const k=n>0?n:('unnum-'+(++unnumKeySeq));
+    const prev=n>0?byNum.get(k):undefined;
+    if(!prev){byNum.set(k,{number:n,question:String(r.question),answer:String(r.answer||''),matched:!!r.answer});added++;continue;}
     const a=nclexStripStemPrefix(prev.question),b=nclexStripStemPrefix(r.question);
     if(a&&b&&a!==b&&(Math.min(a.length,b.length)<5||(!a.startsWith(b.slice(0,40))&&!b.startsWith(a.slice(0,40)))))collisions++;
     if(!prev.matched&&r.answer){prev.answer=String(r.answer);prev.matched=true;filled++;}

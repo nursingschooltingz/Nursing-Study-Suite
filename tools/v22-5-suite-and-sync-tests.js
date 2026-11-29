@@ -2,6 +2,7 @@
 
 const vm = require('vm');
 const { webcrypto } = require('crypto');
+const { extractSpan } = require('./repo-checks');
 
 module.exports = async function runV225SuiteAndSyncTests(S, t) {
   const babelStart = S.indexOf('<script id="suite-app">');
@@ -9,6 +10,7 @@ module.exports = async function runV225SuiteAndSyncTests(S, t) {
   const headSource = S.slice(0, babelStart);
   const inlineBlocks = [...headSource.matchAll(/^<script(?:\s+id="suite-(?:boot|core)")?>([\s\S]*?)^<\/script>/gm)].map(m => m[1]);
   if (inlineBlocks.length < 2) throw new Error('v22.5 tests: expected >= 2 plain script blocks');
+  const nclexUiBlock = extractSpan(S, '/* ── BEGIN NCLEX PRO & TOOL UI COMPONENTS ── */', '/* ── END NCLEX PRO & TOOL UI COMPONENTS ── */');
 
   const noop = () => {};
   const makeMockStorage = () => {
@@ -64,6 +66,7 @@ module.exports = async function runV225SuiteAndSyncTests(S, t) {
   g.window = g;
   const ctx = vm.createContext(g);
   inlineBlocks.forEach((code, idx) => vm.runInContext(code, ctx, { filename: 'v225-plain-' + (idx + 1) + '.js', timeout: 10000 }));
+  vm.runInContext(nclexUiBlock, ctx, { filename: 'v225-nclex-ui.js', timeout: 10000 });
   const E = vm.runInContext(
     '({CASE_STUDY_JSON_SCHEMA,CASE_BROAD_MIX_THRESHOLD,CASE_BROAD_CLUSTER_SIZE,GEN_LEDGER_MAX_TITLES,' +
     'buildCaseStudyJsonSchema,caseResolveEnabledTypeNames,caseAttachRunTypeContract,caseNormalizeParsedNgnFields,' +

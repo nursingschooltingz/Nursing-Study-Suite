@@ -16,10 +16,7 @@ async function section(t,names,fn){
   try{results=await fn();}catch(e){results={};console.log('      v18.0 transport section error: '+(e&&e.message||e));}
   for(const name of names)t(name,results[name]===true);
 }
-function loadBabel(){
-  const babelPath=process.env.NSS_BABEL_STANDALONE||path.join(os.tmpdir(),'nursing-study-suite-verify/node_modules/@babel/standalone/babel.js');
-  return require(babelPath);
-}
+const {transformJsx}=require('../verify-repo');
 // Minimal hook runtime: enough of React to render one function component repeatedly (as in settings-focus-tests).
 function createRuntime(context){
   const hooks=[];let cursor=0,pending=[];
@@ -122,11 +119,10 @@ module.exports=async function run(S,t){
     'L4: the drawer counts nine tools and the manual hint names the NCLEX to Anki exception',
     'v20.2 + v21.10: xhigh pill is enabled on Hydrogen and Neon rows (disabled only for manual Argon IDs), and Reset defaults restores gemini-4-hydrogen/neon'];
   await section(t,SET,()=>{
-    const Babel=loadBabel();
     const constants=span(S,'const TOOL_PROFILE_DEFAULTS={','\n};')+'\n};\n'+span(S,'const PROFILE_ROWS=[','\n];')+'\n];\n'+span(S,'const MODEL_ID_RE=','\n')+'\n';
     const component=span(S,'function ConfigSidebar({onClose,activeTool}){','\n  );\n}\n')+'\n  );\n}\n';
     const prelude='const {useState,useRef,useCallback,useEffect,useMemo,useContext}=React;const ConfigCtx={};function useConfig(){return useContext(ConfigCtx);}\n';
-    const compiled=Babel.transform(prelude+constants+component+'\nreturn ConfigSidebar;',{presets:['react'],parserOpts:{allowReturnOutsideFunction:true}}).code;
+    const compiled=transformJsx(prelude+constants+component+'\nreturn ConfigSidebar;',{allowReturnOutsideFunction:true});
     const document={addEventListener(){},removeEventListener(){},getElementById(){return null;}};
     const mount=cfg=>{const rt=createRuntime(cfg);const C=new Function('React','document',compiled)(rt.React,document);return props=>rt.render(C,{onClose(){},...props});};
     const sets={hydrogen:[],neon:[]};
@@ -176,9 +172,8 @@ module.exports=async function run(S,t){
     'L16: a cleared field stays empty while focused and shows the clamped value after blur',
     'L16: every number field in the suite renders through NumberInput'];
   await section(t,NUM,()=>{
-    const Babel=loadBabel();
     const src=span(S,'function NumberInput(','\n}\n')+'\n}\n';
-    const compiled=Babel.transform('const {useState}=React;\n'+src+'\nreturn NumberInput;',{presets:['react'],parserOpts:{allowReturnOutsideFunction:true}}).code;
+    const compiled=transformJsx('const {useState}=React;\n'+src+'\nreturn NumberInput;',{allowReturnOutsideFunction:true});
     const rt=createRuntime(null),NumberInput=new Function('React',compiled)(rt.React);
     let total=50;const setTotal=v=>{total=v;};
     // The NCLEX Generator's own clamp, applied through the field's unchanged onChange.

@@ -65,9 +65,8 @@ async function run(S,t){
   const calc=(result='140 mg',expression='2 mg/kg × 70 kg = ')=>(Object.assign(fixture({id:'calc',type:'Calculation',stem:'Calculate the dose.',options:[],correctAnswers:[result],rationales:[{option:'Answer',text:expression+result,supportType:'direct',factIds:['f1']}]}),{}));
   const calcErrors=cs=>C.validateCaseStudy(cs,index('Dose is 2 mg/kg.'),new Set(['f1']),'Synthetic').filter(i=>i.sev==='error');
   const weighted=(result,expression)=>{const cs=calc(result,expression);cs.stages[0].data=[{label:'Weight',value:'70 kg',supportType:'neutral-framing',availability:'revealed',factIds:[]}];return cs;};
-  const babelPath=process.env.NSS_BABEL_STANDALONE||require('path').join(require('os').tmpdir(),'nursing-study-suite-verify/node_modules/@babel/standalone/babel.js');
-  const Babel=require(babelPath),browserCode=load(S,code=>Babel.transform(code,{presets:['react'],parserOpts:{allowReturnOutsideFunction:true}}).code);
-  t('browser Babel transformed calculation executes exact BigInt arithmetic',!browserCode.validateCaseStudy(weighted(),index('Dose is 2 mg/kg.'),new Set(['f1']),'Synthetic').some(i=>i.sev==='error'));
+  const {transformJsx}=require('../verify-repo'),browserCode=load(S,code=>transformJsx(code,{allowReturnOutsideFunction:true}));
+  t('browser esbuild transformed calculation executes exact BigInt arithmetic',!browserCode.validateCaseStudy(weighted(),index('Dose is 2 mg/kg.'),new Set(['f1']),'Synthetic').some(i=>i.sev==='error'));
   for(const expression of ['2 mg/kg × 70 kg = ','2 mg/kg multiplied by 70 kg gives '])t('verified dose calculation '+expression,calcErrors(weighted('140 mg',expression)).length===0);
   for(const result of ['150 mg','140 mL'])t('wrong calculation '+result+' rejected',calcErrors(weighted(result)).length>0);
   for(const answer of ['150','2 mg/kg','140 bananas']){const cs=weighted();cs.stages[0].questions[0].correctAnswers=[answer];t('answer must agree with derived result '+answer,calcErrors(cs).some(i=>i.msg.includes('answer')));}

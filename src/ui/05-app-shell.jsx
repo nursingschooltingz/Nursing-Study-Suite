@@ -240,8 +240,9 @@ function App(){
   const currentKnowledge=useRef(EMPTY_LATTE_KB),kbMutation=useRef(0),mounted=useRef(true);
   const [hydrated,setHydrated]=useState(false),[recoveryChoices,setRecoveryChoices]=useState([]);
   const [saveRequest,setSaveRequest]=useState(null);
+  const makeSaveQueue=useCallback(()=>kbCreateSaveQueue({write:kbSavePersisted,remove:kbDeletePersisted,writeFallback:record=>localStorage.setItem(KB_FALLBACK_KEY,JSON.stringify(record)),captureFallbacks:kbCaptureFallbacks,clearFallbacks:kbClearFallbacks,writer:Date.now()+'-'+Math.random().toString(36).slice(2)}),[]);
   const saveQueue=useRef(null);
-  if(!saveQueue.current)saveQueue.current=kbCreateSaveQueue({write:kbSavePersisted,remove:kbDeletePersisted,writeFallback:record=>localStorage.setItem(KB_FALLBACK_KEY,JSON.stringify(record)),captureFallbacks:kbCaptureFallbacks,clearFallbacks:kbClearFallbacks,writer:Date.now()+'-'+Math.random().toString(36).slice(2)});
+  if(!saveQueue.current)saveQueue.current=makeSaveQueue();
   const setKnowledgeBase=useCallback(value=>{
     const kb=typeof value==='function'?value(currentKnowledge.current):value;
     const replaced=kb!==currentKnowledge.current;currentKnowledge.current=kb;const mutation=++kbMutation.current;
@@ -390,22 +391,54 @@ function App(){
   const [cloudNote,setCloudNote]=useState('');
   const [cloudKbs,setCloudKbs]=useState([]);
   const [showCloudModal,setShowCloudModal]=useState(false);
+  const [cloudConflict,setCloudConflict]=useState(null);
+  // v24.0: keep nclexProUrl in a ref and gate initial boot check behind a once-per-mount ref after local IDB hydration so editing nclexProUrl never unmounts all 9 tools or races local IDB restore.
+  const nclexProUrlRef=useRef(nclexProUrl);
+  useEffect(()=>{nclexProUrlRef.current=nclexProUrl;},[nclexProUrl]);
+  const bootCheckedRef=useRef(false);
+
+  const rehydrateSettingsFromStorage=useCallback(()=>{
+    let ls=null;try{ls=localStorage;}catch{return;}
+    if(!ls)return;
+    const next=loadModelSettings(ls);
+    setHydrogenModel(next.hydrogenModel);setNeonModel(next.neonModel);
+    setThinkingMode(next.thinkingMode);setHydrogenLevel(next.hydrogenLevel);setNeonLevel(next.neonLevel);
+    try{const ap=ls.getItem('latte_auto_profile_v1');if(ap!==null)setAutoProfile(ap==='1');}catch{}
+    try{
+      const r=ls.getItem('latte_tool_profiles_v1');
+      const p=r?JSON.parse(r):null;
+      if(p&&typeof p==='object'&&!Array.isArray(p)){
+        const cp={...p};if(cp.casesAudit&&!cp.itemAudit)cp.itemAudit=cp.casesAudit;delete cp.casesAudit;
+        const valid={};for(const id of Object.keys(TOOL_PROFILE_DEFAULTS)){const row=cp[id];const m=(row&&(row.m==='pro'||row.m==='argon'))?'neon':row&&row.m;if(row&&typeof row==='object'&&!Array.isArray(row)&&['hydrogen','neon'].includes(m)&&['low','medium','high','xhigh'].includes(row.lv))valid[id]={m,lv:row.lv};}
+        setProfiles({...TOOL_PROFILE_DEFAULTS,...valid});
+      }
+    }catch{}
+    try{
+      const savedUrl=typeof nclexProLoadUrl==='function'?nclexProLoadUrl(ls):'';
+      if(savedUrl)setNclexProUrlState(savedUrl);
+    }catch{}
+  },[]);
+
+  const syncCanonicalLedger=useCallback(async()=>{
+    const localObj=typeof _genLedgerReadStore==='function'?_genLedgerReadStore():{schemaVersion:1,byKb:Object.create(null)};
+    const lRes=await SuiteVaultClient.syncLedger(localObj);
+    if(lRes&&lRes.ledger&&typeof localStorage!=='undefined'){
+      const byKb=lRes.ledger.byKb&&typeof lRes.ledger.byKb==='object'?lRes.ledger.byKb:{};
+      const key=typeof GEN_LEDGER_STORAGE_KEY==='string'?GEN_LEDGER_STORAGE_KEY:'latte_gen_fact_ledger_v1';
+      if(Object.keys(byKb).length)localStorage.setItem(key,JSON.stringify({schemaVersion:1,byKb}));
+      else localStorage.removeItem(key);
+      if(typeof _genLedgerNotify==='function')_genLedgerNotify('',null);
+    }
+  },[]);
 
   const hydrateFromCloud=useCallback(async()=>{
     if(!isHostedVault||!SuiteVaultClient.isUnlocked())return;
     setCloudBusy(true);setVaultError('');
     try{
       const origin=SuiteVaultClient.getNclexProOrigin();
-      if(origin&&!nclexProUrl)setNclexProUrl(origin);
-      try{await SuiteVaultClient.syncSettings(false);}catch{}
-      try{
-        const localRaw=typeof localStorage!=='undefined'?localStorage.getItem('latte_gen_fact_ledger_v1'):null;
-        const localObj=localRaw?JSON.parse(localRaw):{version:1,kbs:{}};
-        const lRes=await SuiteVaultClient.syncLedger(localObj);
-        if(lRes&&lRes.ledger&&typeof localStorage!=='undefined'){
-          localStorage.setItem('latte_gen_fact_ledger_v1',JSON.stringify(lRes.ledger));
-        }
-      }catch{}
+      if(origin&&!nclexProUrlRef.current)setNclexProUrl(origin);
+      try{await SuiteVaultClient.syncSettings(false);rehydrateSettingsFromStorage();}catch{}
+      try{await syncCanonicalLedger();}catch{}
       const list=await SuiteVaultClient.listKbs();
       setCloudKbs(list);
       // Auto-load the latest synced KB if the local workspace is currently empty
@@ -422,7 +455,7 @@ function App(){
       setVaultError(err&&err.message?err.message:String(err));
       setCloudNote('error');
     }finally{setCloudBusy(false);}
-  },[isHostedVault,nclexProUrl,setNclexProUrl,setKnowledgeBase]);
+  },[isHostedVault,setNclexProUrl,setKnowledgeBase,rehydrateSettingsFromStorage,syncCanonicalLedger]);
 
   const checkVaultSession=useCallback(async()=>{
     if(!isHostedVault)return;
@@ -430,14 +463,22 @@ function App(){
     try{
       const res=await SuiteVaultClient.tryResumeSession();
       setVaultStatus(res.status);
-      if(res.status==='unlocked')await hydrateFromCloud();
+      if(res.status==='unlocked'){
+        if(res.offline)setCloudNote('offline');
+        else await hydrateFromCloud();
+      }
     }catch(err){
       setVaultStatus('locked');
       setVaultError(err&&err.message?err.message:String(err));
     }
   },[isHostedVault,hydrateFromCloud]);
 
-  useEffect(()=>{if(isHostedVault)checkVaultSession();},[isHostedVault,checkVaultSession]);
+  useEffect(()=>{
+    if(isHostedVault&&hydrated&&!bootCheckedRef.current){
+      bootCheckedRef.current=true;
+      checkVaultSession();
+    }
+  },[isHostedVault,hydrated,checkVaultSession]);
 
   const handleVaultUnlock=useCallback(async(passphrase)=>{
     await SuiteVaultClient.unlockWithPassphrase(passphrase);
@@ -447,15 +488,10 @@ function App(){
 
   const handleCloudSyncNow=useCallback(async()=>{
     if(!isHostedVault||!SuiteVaultClient.isUnlocked()||cloudBusy)return;
-    setCloudBusy(true);setVaultError('');setCloudNote('syncing');
+    setCloudBusy(true);setVaultError('');setCloudConflict(null);setCloudNote('syncing');
     try{
       await SuiteVaultClient.syncSettings(true);
-      try{
-        const localRaw=typeof localStorage!=='undefined'?localStorage.getItem('latte_gen_fact_ledger_v1'):null;
-        const localObj=localRaw?JSON.parse(localRaw):{version:1,kbs:{}};
-        const lRes=await SuiteVaultClient.syncLedger(localObj);
-        if(lRes&&lRes.ledger&&typeof localStorage!=='undefined')localStorage.setItem('latte_gen_fact_ledger_v1',JSON.stringify(lRes.ledger));
-      }catch{}
+      try{await syncCanonicalLedger();}catch{}
       const curKb=currentKnowledge.current;
       if(curKb&&Array.isArray(curKb.conditions)&&curKb.conditions.length){
         await SuiteVaultClient.pushKb(curKb);
@@ -464,10 +500,51 @@ function App(){
       setCloudKbs(list);
       setCloudNote('synced');
     }catch(err){
+      if(err&&err.conflict){
+        setCloudConflict({kbId:err.kbId,currentRev:err.currentRev,remoteKb:err.remoteKb||null});
+        setShowCloudModal(true);
+        setVaultError(err.message);
+        setCloudNote('conflict');
+      }else{
+        setVaultError(err&&err.message?err.message:String(err));
+        setCloudNote('error');
+      }
+    }finally{setCloudBusy(false);}
+  },[isHostedVault,cloudBusy,syncCanonicalLedger]);
+
+  const handleResolveCloudConflict=useCallback(async(action)=>{
+    if(!isHostedVault||!cloudConflict||cloudBusy)return;
+    setCloudBusy(true);setVaultError('');
+    try{
+      if(action==='pull'){
+        let remoteKb=cloudConflict.remoteKb;
+        if(!remoteKb){
+          const pulled=await SuiteVaultClient.pullKb(cloudConflict.kbId);
+          remoteKb=pulled&&pulled.kb;
+        }
+        if(remoteKb&&Array.isArray(remoteKb.conditions)&&remoteKb.conditions.length){
+          const norm=typeof kbNormalizeImported==='function'?kbNormalizeImported(remoteKb,{restore:true}):{kb:remoteKb};
+          const clean=norm&&norm.kb?norm.kb:remoteKb;
+          if(clean&&clean.conditions&&clean.conditions.length)setKnowledgeBase(clean);
+        }
+        setCloudConflict(null);
+        setCloudKbs(await SuiteVaultClient.listKbs());
+        setShowCloudModal(false);
+        setCloudNote('synced');
+      }else if(action==='overwrite'){
+        const curKb=currentKnowledge.current;
+        if(curKb&&Array.isArray(curKb.conditions)&&curKb.conditions.length){
+          await SuiteVaultClient.pushKb(curKb,cloudConflict.kbId,{forceOverwrite:true,expectedRev:cloudConflict.currentRev});
+        }
+        setCloudConflict(null);
+        setCloudKbs(await SuiteVaultClient.listKbs());
+        setCloudNote('synced');
+      }
+    }catch(err){
       setVaultError(err&&err.message?err.message:String(err));
       setCloudNote('error');
     }finally{setCloudBusy(false);}
-  },[isHostedVault,cloudBusy]);
+  },[isHostedVault,cloudConflict,cloudBusy,setKnowledgeBase]);
 
   const handleCloudPullKb=useCallback(async(kbId)=>{
     if(!isHostedVault||cloudBusy)return;
@@ -499,12 +576,22 @@ function App(){
 
   const handleVaultLock=useCallback(async()=>{
     if(!isHostedVault)return;
+    // v24.0: bypass saveQueue (previously setKnowledgeBase(EMPTY_LATTE_KB) enqueued kbDeletePersisted on deleted IDB, tripping KBConflict and permanently wedging blocked=true), reset saveQueue cleanly, and purge all App-level study/handoff state.
     await SuiteVaultClient.lockVault();
-    setApiKey('');setNclexProPass('');
-    setKnowledgeBase(EMPTY_LATTE_KB);
-    setCloudKbs([]);setShowCloudModal(false);setCloudNote('');
+    setApiKey('');setNclexProPass('');setNclexProUrlState('');
+    ++kbMutation.current;
+    currentKnowledge.current=EMPTY_LATTE_KB;
+    publishKnowledgeBase(EMPTY_LATTE_KB);
+    setSaveRequest(null);setRecoveryChoices([]);setPersistenceError('');setPersistenceStatus('ready');
+    const freshQueue=makeSaveQueue();
+    try{freshQueue.setHead(null,kbCaptureFallbacks());}catch{freshQueue.setHead(null,undefined);}
+    saveQueue.current=freshQueue;
+    setArtifactRegistry(EMPTY_ARTIFACT_REGISTRY);setInspectedFactId(null);
+    setSharedAnkiDeck(null);setKbHandoff(null);
+    setVisitedTabs(new Set(['knowledge']));setActiveTool('knowledge');
+    setCloudKbs([]);setShowCloudModal(false);setCloudNote('');setCloudConflict(null);
     setVaultStatus('locked');
-  },[isHostedVault,setApiKey,setNclexProPass,setKnowledgeBase]);
+  },[isHostedVault,setApiKey,setNclexProPass,makeSaveQueue]);
 
   if(isHostedVault&&vaultStatus!=='unlocked'){
     return <SuiteVaultLockOverlay status={vaultStatus} error={vaultError} onUnlock={handleVaultUnlock} onRefresh={checkVaultSession}/>;
@@ -568,13 +655,13 @@ function App(){
               </span>
               {activeTool==='knowledge'&&knowledgeBase.conditions?.length>0&&<span className={'chip '+(entitiesWithoutFacts?'warn':'ok')} title="Medication, diagnostic and scoring-tool entries with no facts reach no other tool">{entitiesWithoutFacts} entities without facts</span>}
               <span className={'chip mono '+(persistenceStatus==='error'||persistenceStatus==='conflict'?'bad':persistenceStatus==='fallback'?'warn':'')} title="Browser save state for the Knowledge Base">save: {persistenceStatus}</span>
-              {isHostedVault&&<button type="button" className={'chip '+(cloudNote==='error'?'bad':cloudNote==='synced'?'ok':'')} disabled={cloudBusy} onClick={handleCloudSyncNow} title="Encrypt and sync active Knowledge Base, Ledger, and Settings to Cloudflare Vault">{cloudBusy?'☁ syncing…':cloudNote==='synced'?'☁ Synced':'☁ Sync'}</button>}
+              {isHostedVault&&<button type="button" className={'chip '+(cloudNote==='error'||cloudNote==='conflict'?'bad':cloudNote==='offline'?'warn':cloudNote==='synced'?'ok':'')} disabled={cloudBusy} onClick={handleCloudSyncNow} title="Encrypt and sync active Knowledge Base, Ledger, and Settings to Cloudflare Vault">{cloudBusy?'☁ syncing…':cloudNote==='conflict'?'☁ Conflict':cloudNote==='offline'?'☁ Offline':cloudNote==='synced'?'☁ Synced':'☁ Sync'}</button>}
               {isHostedVault&&<button type="button" className="chip" onClick={()=>{setShowCloudModal(true);SuiteVaultClient.listKbs().then(setCloudKbs).catch(()=>{});}} title="Browse and load encrypted Knowledge Bases stored in your Cloudflare Vault">📚 Cloud ({cloudKbs.length})</button>}
               {isHostedVault&&<button type="button" className="chip" onClick={handleVaultLock} title="Lock vault and wipe local decrypted session and Gemini API key">🔒 Lock</button>}
               <button type="button" className={'chip '+(apiKey?'act':'warn')} onClick={openSettings}>{apiKey?'API key added':'Add API key'}</button>
             </div>
           </header>
-          {isHostedVault&&showCloudModal&&<SuiteCloudKbModal kbs={cloudKbs} busy={cloudBusy} error={vaultError} hasLocalKb={Boolean(knowledgeBase.conditions?.length)} onClose={()=>setShowCloudModal(false)} onPull={handleCloudPullKb} onDelete={handleCloudDeleteKb} onPushCurrent={handleCloudSyncNow} onRefresh={()=>{setCloudBusy(true);SuiteVaultClient.listKbs().then(setCloudKbs).catch(e=>setVaultError(e.message)).finally(()=>setCloudBusy(false));}}/>}
+          {isHostedVault&&showCloudModal&&<SuiteCloudKbModal kbs={cloudKbs} busy={cloudBusy} error={vaultError} conflict={cloudConflict} onResolveConflict={handleResolveCloudConflict} hasLocalKb={Boolean(knowledgeBase.conditions?.length)} onClose={()=>setShowCloudModal(false)} onPull={handleCloudPullKb} onDelete={handleCloudDeleteKb} onPushCurrent={handleCloudSyncNow} onRefresh={()=>{setCloudBusy(true);SuiteVaultClient.listKbs().then(setCloudKbs).catch(e=>setVaultError(e.message)).finally(()=>setCloudBusy(false));}}/>}
           <div className="workspace-body">
             {TOOLS.map(t=>{const C=(visitedTabs.has(t.id)||activeTool===t.id)?TOOL_COMPONENTS[t.id]:NoopTool;return <section key={t.id} id={'tool-'+t.id} aria-label={t.title} style={{display:activeTool===t.id?'contents':'none'}}><ToolBoundary name={t.title}><C/></ToolBoundary></section>;})}
           </div>

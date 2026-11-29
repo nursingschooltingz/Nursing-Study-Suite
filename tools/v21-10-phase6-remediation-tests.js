@@ -135,13 +135,7 @@ function nodeText(node) {
   return Array.isArray(node.children) ? node.children.map(nodeText).join('') : '';
 }
 
-function loadBabelInstance() {
-  const { PRIVATE_TOOL_ROOT } = require('../verify-repo');
-  const priv = path.join(PRIVATE_TOOL_ROOT, 'node_modules', '@babel', 'standalone', 'babel.js');
-  const babelPath = process.env.NSS_BABEL_STANDALONE ||
-    (fs.existsSync(priv) ? priv : path.join(os.tmpdir(), 'nursing-study-suite-verify', 'node_modules', '@babel', 'standalone', 'babel.js'));
-  return require(babelPath);
-}
+const { transformJsx } = require('../verify-repo');
 
 function makeGeminiOk(text, usage = { promptTokenCount: 100, candidatesTokenCount: 50 }) {
   const payload = {
@@ -1045,16 +1039,15 @@ module.exports = async function runPhase6RemediationTests(S, t) {
       bodyAbortThrowMsg === 'QuotaExceeded body' && bodyAbortThrowClosed === 1);
   }
 
-  // ── 5. H24 Batch 5a: Live Babel-compiled CaseRenderer Interactive NGN Controls (Bowtie, Matrix single/multi, Cloze, Trend) ──
+  // ── 5. H24 Batch 5a: Live esbuild-compiled CaseRenderer Interactive NGN Controls (Bowtie, Matrix single/multi, Cloze, Trend) ──
   {
-    const Babel = loadBabelInstance();
     const caseRendererSrc = extractSpan(S, 'function CaseRenderer({caseStudy:cs}){', '\nfunction GizmoImporter(){');
     const rt = createMinimalReact(new Map());
-    const compiled = Babel.transform(
+    const compiled = transformJsx(
       'const {useState,useRef,useCallback,useEffect,useMemo,useContext}=React;\n' +
       caseRendererSrc + '\nreturn CaseRenderer;',
-      { presets: ['react'], parserOpts: { allowReturnOutsideFunction: true } }
-    ).code;
+      { allowReturnOutsideFunction: true }
+    );
     const CaseRenderer = new Function('React', 'FactTag', 'caseFormatAnswerSummary', compiled)(
       rt.React,
       ({ factId }) => rt.React.createElement('span', { className: 'fact-tag' }, factId),
@@ -1208,7 +1201,6 @@ module.exports = async function runPhase6RemediationTests(S, t) {
 
   // ── 6. H24 Batch 5b: Live CourseAnalyzer -> CourseBriefCtx -> KnowledgeBaseBuilder Handoff ──
   {
-    const Babel = loadBabelInstance();
     const kbbSrc = extractSpan(S, 'function KnowledgeBaseBuilder(){', '\nfunction PriorityAnalyzer(){');
 
     const contexts = new Map();
@@ -1234,6 +1226,7 @@ module.exports = async function runPhase6RemediationTests(S, t) {
     kbbSandbox.globalThis = kbbSandbox;
     const kbbCtx = vm.createContext(kbbSandbox);
     vm.runInContext(mainPlainScript.code, kbbCtx, { filename: 'suite-plain-kbb.js' });
+    vm.runInContext(extractSpan(S, '/* ── BEGIN NCLEX PRO & TOOL UI COMPONENTS ── */', '/* ── END NCLEX PRO & TOOL UI COMPONENTS ── */'), kbbCtx, { filename: 'nclex-pro-ui-kbb.js' });
     // Keep child layout primitives stateless during tree traversal so Disclose's internal useState
     // does not advance KnowledgeBaseBuilder's hook cursor inside collectNodes/nodeText.
     kbbCtx.Disclose = Pass;
@@ -1242,7 +1235,7 @@ module.exports = async function runPhase6RemediationTests(S, t) {
     kbbCtx.ResultsHead = Pass;
     kbbCtx.EmptyState = () => null;
     kbbCtx.RunStatus = () => null;
-    const kbbCompiled = Babel.transform(kbbSrc, { presets: ['react'] }).code;
+    const kbbCompiled = transformJsx(kbbSrc);
     vm.runInContext(kbbCompiled, kbbCtx, { filename: 'KnowledgeBaseBuilder.jsx' });
     const { ConfigCtx, KnowledgeCtx, CourseBriefCtx, KnowledgeBaseBuilder } = vm.runInContext(
       '({ ConfigCtx, KnowledgeCtx, CourseBriefCtx, KnowledgeBaseBuilder })',

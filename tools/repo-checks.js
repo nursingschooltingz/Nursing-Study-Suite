@@ -90,6 +90,24 @@ function resolveSuiteFile({ rootDir = process.cwd(), explicit = '' } = {}) {
   return path.join(root, candidates[0]);
 }
 
+// v24.0: detect Proton Drive Name clash files across source, build, tooling, and Worker directories (not just root HTML).
+const NAME_CLASH_SCAN_DIRS = Object.freeze(['src', 'scripts', 'tools', 'cloudflare-app']);
+function findNameClashFiles(rootDir = process.cwd(), dirs = NAME_CLASH_SCAN_DIRS) {
+  const root = path.resolve(rootDir);
+  const found = [];
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === '.wrangler' || entry.name === '.vault_build') continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && NAME_CLASH_RE.test(entry.name)) found.push(path.relative(root, full).replace(/\\/g, '/'));
+    }
+  };
+  for (const rel of dirs) walk(path.join(root, rel));
+  return found.sort((a, b) => a.localeCompare(b));
+}
+
 function countExact(haystack, needle) {
   if (!needle) throw new Error('countExact requires a non-empty needle');
   let count = 0;
@@ -183,7 +201,8 @@ function extractAnchoredRegex(source, anchor, startMarker, endMarker, flags = ''
 // app's geminiOutputCap.
 // v18.2: Argon's cap is 65,536 like every other model's; the 32,768 limit v17.13 assumed was refuted by a live call.
 // The per-model branch stays so a model with a lower limit is a one-number change, as in the app.
-const MEASUREMENT_OUTPUT_CAP = 65536, MEASUREMENT_NEON_CAP = 65536, MEASUREMENT_ARGON_CAP = 65536;
+// v24.0 (owner-approved): match the app's 131,072 (128K) Gemini 4 long-decode ceiling.
+const MEASUREMENT_OUTPUT_CAP = 131072, MEASUREMENT_NEON_CAP = 131072, MEASUREMENT_ARGON_CAP = 131072;
 function measurementOutputCap(model) {
   const m = String(model || '');
   return /neon/i.test(m) ? MEASUREMENT_NEON_CAP : /argon/i.test(m) ? MEASUREMENT_ARGON_CAP : MEASUREMENT_OUTPUT_CAP;
@@ -269,7 +288,7 @@ function parseMeasurementArgs(argv, kind) {
     const topDir = relFromRepo ? relFromRepo.split(path.sep)[0].toLowerCase() : '';
     const baseName = path.basename(config.out);
     const isProtectedFile =
-      ['tools', 'docs', '.git'].includes(topDir) ||
+      ['tools', 'docs', '.git', 'src', 'scripts', 'cloudflare-app'].includes(topDir) ||
       /^\./.test(baseName) ||
       /^license(?:\.[^.]*)?$/i.test(baseName) ||
       /\.(?:html?|m?js|cjs|md)$/i.test(baseName) ||
@@ -423,6 +442,7 @@ module.exports = {
   extractAnchoredRegex,
   extractPromptLiteral,
   extractSpan,
+  findNameClashFiles,
   listSuiteFiles,
   resolveSuiteFile,
   measurementPlan,

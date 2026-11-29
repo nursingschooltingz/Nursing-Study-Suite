@@ -83,8 +83,9 @@ function loadModelSettings(storage,defaults=MODEL_SETTINGS_DEFAULTS){
     else if(ver<2&&THINKING_LEVELS.includes(saved.proLevel))out.neonLevel=saved.proLevel;
   }
   for(const key of ['hydrogenLevel','neonLevel'])if(THINKING_LEVELS.includes(saved[key]))out[key]=saved[key];
-  // v21.10: Neon supports low/medium/high/xhigh; clamp xhigh -> high ONLY when the user explicitly typed an Argon model ID into the second slot.
-  if(/argon/i.test(out.neonModel)&&out.neonLevel==='xhigh')out.neonLevel='high';
+  // v21.10 + v24.0: Neon & Hydrogen support low/medium/high/xhigh; clamp xhigh -> high for Argon or Carbon on either slot.
+  if(/argon|carbon/i.test(out.neonModel)&&out.neonLevel==='xhigh')out.neonLevel='high';
+  if(/argon|carbon/i.test(out.hydrogenModel)&&out.hydrogenLevel==='xhigh')out.hydrogenLevel='high';
   if(typeof saved.thinkingMode==='boolean')out.thinkingMode=saved.thinkingMode;
   return out;
 }
@@ -618,7 +619,10 @@ function geminiSSEParser(onEvent){
 // returned HTTP 200. The lower cap stopped reasoning-heavy Argon work (Priority synthesis has thought for 62,914
 // tokens in one request) at half the allowed budget. Both caps are now 65,536; the per-model split stays so a model
 // with a lower limit is a one-number change.
-const GEMINI_OUTPUT_CAP=65536,NEON_OUTPUT_CAP=65536,ARGON_OUTPUT_CAP=65536;
+// v24.0 (owner-approved): raise Gemini 4 output cap from 65,536 to 131,072 (128K) so long-decode requests can cross
+// the 65,536-token single-hop boundary transparently via FinishReason.CONTINUATION + continuationToken (up to 3 hops)
+// without losing generateContent's store:false privacy opt-out (Interactions background:true requires store:true).
+const GEMINI_OUTPUT_CAP=131072,NEON_OUTPUT_CAP=131072,ARGON_OUTPUT_CAP=131072;
 function geminiIsNeon(model){return /neon/i.test(String(model||''));}
 function geminiIsArgon(model){return /argon/i.test(String(model||''));}
 function geminiIsCarbon(model){return /carbon/i.test(String(model||''));}

@@ -22,7 +22,26 @@ function _renderSanitizerHaltBanner(){
     window.__latteBootFailed=true;
     var root=document.getElementById('root');
     if(!root)return;
-    root.innerHTML='<div role="alert" style="max-width:720px;margin:60px auto;padding:24px;color:var(--accent-red);background:var(--bg-card);border:1px solid var(--border);border-radius:10px;font-family:var(--font-ui);font-size:13px;line-height:1.6"><b>P-LATE Study Suite failed to start.</b><br>'+String(message||'A required bundled library did not initialize.')+'<br><span style="color:var(--text-dim)">Reload the page to retry. If offline in the hosted PWA, reconnect once so the service worker refreshes the bundle.</span></div>';
+    // v24.0: render boot errors strictly via DOM textContent instead of innerHTML so uncaught startup error strings can never inject HTML/XSS.
+    var text='P-LATE Study Suite failed to start. '+String(message||'A required bundled library did not initialize.');
+    if(typeof document.createElement!=='function'||typeof root.appendChild!=='function'){
+      root.textContent=text;
+      return;
+    }
+    var box=document.createElement('div');
+    box.setAttribute('role','alert');
+    box.setAttribute('style','max-width:720px;margin:60px auto;padding:24px;color:var(--accent-red);background:var(--bg-card);border:1px solid var(--border);border-radius:10px;font-family:var(--font-ui);font-size:13px;line-height:1.6');
+    var title=document.createElement('b');
+    title.textContent='P-LATE Study Suite failed to start.';
+    var detail=document.createElement('div');
+    detail.setAttribute('style','margin-top:6px');
+    detail.textContent=String(message||'A required bundled library did not initialize.');
+    var hint=document.createElement('div');
+    hint.setAttribute('style','margin-top:6px;color:var(--text-dim)');
+    hint.textContent='Reload the page to retry. If offline in the hosted PWA, reconnect once so the service worker refreshes the bundle.';
+    box.appendChild(title);box.appendChild(detail);box.appendChild(hint);
+    while(root.firstChild&&typeof root.removeChild==='function')root.removeChild(root.firstChild);
+    root.appendChild(box);
   }
   window.__latteBootFail=bootFail;
   window.addEventListener('error',function(e){if(!window.__latteMounted&&!window.__latteBootFailed)bootFail(e.message||'Startup script error.');});

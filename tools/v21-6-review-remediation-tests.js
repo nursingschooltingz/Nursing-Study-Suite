@@ -370,17 +370,12 @@ module.exports = async function runV216ReviewRemediationTests(S, t) {
     }
 
     // Prove bootSmoke catches a TDZ ReferenceError inside a lazy-mounted tool component (GizmoImporter)
-    const os = require('os');
-    const babelPath = process.env.NSS_BABEL_STANDALONE || path.join(os.tmpdir(), 'nursing-study-suite-verify', 'node_modules', '@babel', 'standalone', 'babel.js');
-    const Babel = require(babelPath);
+    const { transformJsx } = require('../verify-repo');
     const mutatedBabel = babelScript.replace(
       /function GizmoImporter\(\)\s*\{/,
       'function GizmoImporter(){ const _tdzRead = _tdzVarBeforeInit; let _tdzVarBeforeInit = 1;'
     );
-    const { code: mutatedCompiled } = Babel.transform(mutatedBabel, {
-      presets: ['react'],
-      plugins: ['transform-class-properties', 'transform-object-rest-spread', 'transform-flow-strip-types'],
-    });
+    const mutatedCompiled = transformJsx(mutatedBabel);
     let tdzCaughtByBootSmoke = false;
     try {
       bootSmoke(mutatedCompiled, S);

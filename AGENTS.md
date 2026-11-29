@@ -23,13 +23,7 @@ Run from the repository root:
 node verify-repo.js
 ```
 
-On a machine without the scratch Babel tool, run once:
-
-```text
-node verify-repo.js --setup-babel
-```
-
-The setup installs `@babel/standalone` under the operating-system temp directory, never in this repository. The verifier requires one unambiguous suite HTML, rejects Proton Drive Name clash copies, checks LF bytes and version agreement, verifies all 13 frozen prompt hashes, checks `Prompts.md`, runs the regression harness with its enforced assertion total, Babel-transforms the full JSX block with the options the page's `data-presets="react"` script tag gets in the browser, has V8 compile that output and the plain head scripts, and evaluates the app's top level once against inert stubs (no network, DOM or rendering), so an invalid regex or a read-before-declaration cannot pass.
+The verifier uses local pinned `esbuild` and `acorn` devDependencies (no external scratch `@babel/standalone` download). It requires one unambiguous suite HTML, rejects Proton Drive Name clash copies across root and source/tooling directories, checks LF bytes and version agreement, confirms deterministic `scripts/build.mjs --check` dual-output parity and zero external runtime CDNs, verifies all 13 frozen prompt hashes, checks `Prompts.md`, runs the regression harness with its enforced assertion total, runs an `acorn` + `esbuild` lexical AST free-identifier check across all authored inline script blocks, has V8 compile the pre-compiled `#suite-app` output plus vendor/boot/core scripts, and evaluates/render-smokes `App`, `ConfigSidebar`, `FactInspectorDrawer`, all 9 `TOOL_COMPONENTS`, and clinical fixtures against inert stubs (no network or live DOM), so an invalid regex, undeclared identifier, or TDZ read-before-declaration cannot pass.
 
 `neia-retest.js` and `davis-transcribe-test.js` make live Gemini API calls and consume quota. **Never run either without explicit user authorization for that run.** They are not repository gates and must never run in CI or through `verify-repo.js`.
 

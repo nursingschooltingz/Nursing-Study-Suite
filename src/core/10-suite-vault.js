@@ -13,12 +13,13 @@ const SUITE_VAULT_MAX_UPLOAD_BYTES=16*1024*1024;
 const SUITE_VAULT_DB_NAME='suite-vault-session-v1';
 const SUITE_VAULT_DB_STORE='session';
 const SUITE_VAULT_ACTIVE_KB_KEY='suite_vault_active_kb_id';
+// v24.0: align allowlist with real localStorage keys (latte_model_settings_v1 + latte_auto_profile_v1; drop nonexistent _v2 and dead latte_course_brief_v1).
 const SUITE_VAULT_SYNCABLE_LS_KEYS=Object.freeze([
-  'latte_model_settings_v2',
+  'latte_model_settings_v1',
+  'latte_auto_profile_v1',
   'latte_tool_profiles_v1',
   'latte_gizmo_import_prompt_v1',
   'suite_nclex_url',
-  'latte_course_brief_v1',
 ]);
 
 function suiteVaultIsHostedMode(){
@@ -45,14 +46,16 @@ const SuiteVaultClient=(()=>{
   const _revCache=new Map(); // blobKey -> rev
 
   function _b64ToBytes(b64){
+    if(typeof nclexProB64ToBytes==='function')return nclexProB64ToBytes(String(b64||''));
     const bin=atob(String(b64||''));
     const out=new Uint8Array(bin.length);
     for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);
     return out;
   }
   function _bytesToB64(bytes){
-    let bin='';
     const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
+    if(typeof nclexProBytesToB64==='function')return nclexProBytesToB64(u8);
+    let bin='';
     const CHUNK=0x8000;
     for(let i=0;i<u8.length;i+=CHUNK)bin+=String.fromCharCode.apply(null,u8.subarray(i,i+CHUNK));
     return btoa(bin);
@@ -215,10 +218,11 @@ const SuiteVaultClient=(()=>{
 
   async function _verifyAndFinalizeSession(authTokenB64,encKey,meta){
     const cfg=await _apiFetch('/api/config',{token:authTokenB64});
-    if(cfg.status===401)throw new Error('Incorrect Study Suite passphrase.');
-    if(cfg.status===429)throw new Error(cfg.data.error||'Too many failed attempts. Please wait and retry.');
-    if(cfg.status===503)throw new Error('Study Suite vault is not initialized yet. Run set_passphrase.mjs first.');
-    if(!cfg.ok)throw new Error(cfg.data.error||`Vault verification failed (HTTP ${cfg.status}).`);
+    const makeErr=msg=>Object.assign(new Error(msg),{status:cfg.status});
+    if(cfg.status===401)throw makeErr('Incorrect Study Suite passphrase.');
+    if(cfg.status===429)throw makeErr(cfg.data.error||'Too many failed attempts. Please wait and retry.');
+    if(cfg.status===503)throw makeErr('Study Suite vault is not initialized yet. Run set_passphrase.mjs first.');
+    if(!cfg.ok)throw makeErr(cfg.data.error||`Vault verification failed (HTTP ${cfg.status}).`);
     const nclexProOrigin=(cfg.data&&typeof cfg.data.nclexProOrigin==='string')?cfg.data.nclexProOrigin.trim():'';
     _session={authTokenB64,encKey,meta,nclexProOrigin};
     await _saveSessionToIdb(_session);
@@ -232,8 +236,21 @@ const SuiteVaultClient=(()=>{
     return {unlocked:true,nclexProOrigin};
   }
 
+  // v24.0: preserve IDB session on offline/5xx/429 outages (only evict on HTTP 401/503 or salt mismatch) so the hosted PWA remains usable offline.
   async function tryResumeSession(){
-    const meta=await fetchMeta();
+    let meta=null;
+    try{
+      meta=await fetchMeta();
+    }catch{
+      const saved=await _loadSessionFromIdb();
+      if(saved){
+        let cachedOrigin='';
+        try{if(typeof localStorage!=='undefined')cachedOrigin=(localStorage.getItem('suite_nclex_url')||'').trim();}catch{}
+        _session={authTokenB64:saved.authTokenB64,encKey:saved.encKey,meta:saved.meta,nclexProOrigin:cachedOrigin};
+        return {status:'unlocked',offline:true,meta:saved.meta,nclexProOrigin:cachedOrigin};
+      }
+      return {status:'locked',meta:null};
+    }
     if(!meta.initialized)return {status:'uninitialized',meta};
     const saved=await _loadSessionFromIdb();
     if(!saved||!saved.meta||saved.meta.authSalt!==meta.authSalt||saved.meta.encSalt!==meta.encSalt){
@@ -243,9 +260,15 @@ const SuiteVaultClient=(()=>{
     try{
       const out=await _verifyAndFinalizeSession(saved.authTokenB64,saved.encKey,meta);
       return {status:'unlocked',meta,nclexProOrigin:out.nclexProOrigin};
-    }catch{
-      await _clearSessionIdb();
-      return {status:'locked',meta};
+    }catch(err){
+      if(err&&(err.status===401||err.status===503)){
+        await _clearSessionIdb();
+        return {status:err.status===503?'uninitialized':'locked',meta};
+      }
+      let cachedOrigin='';
+      try{if(typeof localStorage!=='undefined')cachedOrigin=(localStorage.getItem('suite_nclex_url')||'').trim();}catch{}
+      _session={authTokenB64:saved.authTokenB64,encKey:saved.encKey,meta:saved.meta,nclexProOrigin:cachedOrigin};
+      return {status:'unlocked',offline:true,meta,nclexProOrigin:cachedOrigin};
     }
   }
 
@@ -292,7 +315,8 @@ const SuiteVaultClient=(()=>{
     return {kbId:cleanId,rev:Number(r.data.rev)||0,updatedAt:r.data.updatedAt||'',kb:decrypted};
   }
 
-  async function pushKb(kb,kbIdOverride){
+  // v24.0: stop silently clobbering newer remote KBs on HTTP 409 Conflict; surface a structured conflict error with decrypted remoteKb unless the user explicitly confirms overwrite.
+  async function pushKb(kb,kbIdOverride,opts={}){
     const s=_requireSession();
     const cleanId=suiteVaultSanitizeKbId(kbIdOverride||suiteVaultKbId(kb));
     const blobKey='kb:'+cleanId;
@@ -309,24 +333,28 @@ const SuiteVaultClient=(()=>{
     const payload=await _encryptJson(kb,s.encKey,blobKey);
     if(payload.length>SUITE_VAULT_MAX_UPLOAD_BYTES)throw new Error('Encrypted KB exceeds 16 MB cloud sync cap.');
     const labelEnc=await _encryptJson(labelObj,s.encKey,'kb_label:'+cleanId);
-    let expectedRev=_revCache.has(blobKey)?_revCache.get(blobKey):0;
-    for(let attempt=0;attempt<2;attempt++){
-      const r=await _apiFetch('/api/kb/'+encodeURIComponent(cleanId),{
-        method:'PUT',token:s.authTokenB64,body:{payload,labelEnc,expectedRev,encVer:2},
-      });
-      if(r.status===401){_session=null;await _clearSessionIdb();throw new Error('Vault session expired.');}
-      if(r.status===409&&r.data&&r.data.current&&attempt===0){
-        expectedRev=Number(r.data.current.rev)||0;
-        _revCache.set(blobKey,expectedRev);
-        continue;
+    const hasExplicitRev=Boolean(opts&&opts.forceOverwrite&&Number.isInteger(opts.expectedRev)&&opts.expectedRev>=0);
+    const expectedRev=hasExplicitRev?opts.expectedRev:(_revCache.has(blobKey)?_revCache.get(blobKey):0);
+    const r=await _apiFetch('/api/kb/'+encodeURIComponent(cleanId),{
+      method:'PUT',token:s.authTokenB64,body:{payload,labelEnc,expectedRev,encVer:2},
+    });
+    if(r.status===401){_session=null;await _clearSessionIdb();throw new Error('Vault session expired.');}
+    if(r.status===409&&r.data&&r.data.current){
+      const currentRev=Number(r.data.current.rev)||0;
+      let remoteKb=null;
+      if(r.data.current.payload){
+        try{remoteKb=await _decryptJson(r.data.current.payload,s.encKey,blobKey);}catch{}
       }
-      if(!r.ok)throw new Error(r.data.error||`KB cloud sync failed (HTTP ${r.status}).`);
-      const nextRev=Number(r.data.rev)||expectedRev+1;
-      _revCache.set(blobKey,nextRev);
-      try{if(typeof localStorage!=='undefined')localStorage.setItem(SUITE_VAULT_ACTIVE_KB_KEY,cleanId);}catch{}
-      return {ok:true,kbId:cleanId,rev:nextRev,label:labelObj};
+      throw Object.assign(
+        new Error(`Cloud KB "${cleanId}" changed on another device (rev ${currentRev}). Load remote or confirm overwrite.`),
+        {conflict:true,kbId:cleanId,currentRev,remoteKb}
+      );
     }
-    throw new Error('KB cloud sync conflict persisted after retry.');
+    if(!r.ok)throw new Error(r.data.error||`KB cloud sync failed (HTTP ${r.status}).`);
+    const nextRev=Number(r.data.rev)||expectedRev+1;
+    _revCache.set(blobKey,nextRev);
+    try{if(typeof localStorage!=='undefined')localStorage.setItem(SUITE_VAULT_ACTIVE_KB_KEY,cleanId);}catch{}
+    return {ok:true,kbId:cleanId,rev:nextRev,label:labelObj};
   }
 
   async function deleteKb(kbId){
@@ -339,25 +367,75 @@ const SuiteVaultClient=(()=>{
     return {ok:true,kbId:cleanId};
   }
 
+  function _normalizeLedgerRecFallback(raw,kbKey){
+    const maxStems=typeof GEN_LEDGER_MAX_STEMS==='number'?GEN_LEDGER_MAX_STEMS:60;
+    const maxTitles=typeof GEN_LEDGER_MAX_TITLES==='number'?GEN_LEDGER_MAX_TITLES:40;
+    const uniqLower=arr=>[...new Set((Array.isArray(arr)?arr:[]).map(x=>String(x||'').trim().toLowerCase()).filter(Boolean))];
+    const uniqText=(arr,max)=>[...new Set((Array.isArray(arr)?arr:[]).map(x=>String(x||'').replace(/\s+/g,' ').trim()).filter(Boolean))].slice(-max);
+    const r=(raw&&typeof raw==='object')?raw:{};
+    const n=(r.nclex&&typeof r.nclex==='object')?r.nclex:{};
+    const c=(r.cases&&typeof r.cases==='object')?r.cases:{};
+    return{
+      kbKey:String(kbKey||r.kbKey||''),
+      updatedAt:Math.max(0,Number(r.updatedAt)||0),
+      nclex:{factIds:uniqLower(n.factIds),topicIds:uniqLower(n.topicIds),stems:uniqText(n.stems,maxStems),runCount:Math.max(0,Math.floor(Number(n.runCount)||0)),questionCount:Math.max(0,Math.floor(Number(n.questionCount)||0))},
+      cases:{factIds:uniqLower(c.factIds),topicIds:uniqLower(c.topicIds),titles:uniqText(c.titles,maxTitles),caseCount:Math.max(0,Math.floor(Number(c.caseCount)||0))},
+    };
+  }
+
+  // v24.0: merge canonical {schemaVersion:1, byKb} generation ledger with Object.create(null) instead of {version:1, kbs}, which previously wiped local used-fact history on every cloud sync; gracefully tolerates legacy empty {version:1, kbs:{}} DO blobs.
   function _mergeLedgers(a,b){
-    const out={version:1,kbs:{}};
+    const byKb=Object.create(null);
+    const maxStems=typeof GEN_LEDGER_MAX_STEMS==='number'?GEN_LEDGER_MAX_STEMS:60;
+    const maxTitles=typeof GEN_LEDGER_MAX_TITLES==='number'?GEN_LEDGER_MAX_TITLES:40;
+    const maxKbs=typeof GEN_LEDGER_MAX_KBS==='number'?GEN_LEDGER_MAX_KBS:10;
+    const normRec=(v,k)=>typeof _genLedgerNormalizeRec==='function'?_genLedgerNormalizeRec(v,k):_normalizeLedgerRecFallback(v,k);
     const mergeSide=(src)=>{
-      const kbs=(src&&src.kbs&&typeof src.kbs==='object')?src.kbs:{};
-      for(const [k,v] of Object.entries(kbs)){
-        if(!v||typeof v!=='object'||k==='__proto__'||k==='constructor'||k==='prototype')continue;
-        const dst=out.kbs[k]||(out.kbs[k]={facts:[],topics:[],runs:[]});
-        const fSet=new Set([...(dst.facts||[]),...(Array.isArray(v.facts)?v.facts:[])]);
-        const tSet=new Set([...(dst.topics||[]),...(Array.isArray(v.topics)?v.topics:[])]);
-        dst.facts=[...fSet];dst.topics=[...tSet];
-        const byId=new Map();
-        for(const run of [...(dst.runs||[]),...(Array.isArray(v.runs)?v.runs:[])]){
-          if(run&&typeof run==='object')byId.set(String(run.id||run.ts||JSON.stringify(run)),run);
+      const map=(src&&src.byKb&&typeof src.byKb==='object')?src.byKb:{};
+      for(const [k,v] of Object.entries(map)){
+        if(!k||!v||typeof v!=='object'||k==='__proto__'||k==='constructor'||k==='prototype')continue;
+        const norm=normRec(v,k);
+        const dst=byKb[k];
+        if(!dst){byKb[k]=norm;continue;}
+        dst.updatedAt=Math.max(dst.updatedAt||0,norm.updatedAt||0);
+        for(const kind of ['nclex','cases']){
+          dst[kind].factIds=[...new Set([...dst[kind].factIds,...norm[kind].factIds])];
+          dst[kind].topicIds=[...new Set([...dst[kind].topicIds,...norm[kind].topicIds])];
         }
-        dst.runs=[...byId.values()].slice(-200);
+        dst.nclex.stems=[...new Set([...dst.nclex.stems,...norm.nclex.stems])].slice(-maxStems);
+        dst.nclex.runCount=Math.max(dst.nclex.runCount,norm.nclex.runCount);
+        dst.nclex.questionCount=Math.max(dst.nclex.questionCount,norm.nclex.questionCount);
+        dst.cases.titles=[...new Set([...dst.cases.titles,...norm.cases.titles])].slice(-maxTitles);
+        dst.cases.caseCount=Math.max(dst.cases.caseCount,norm.cases.caseCount);
       }
     };
     mergeSide(a);mergeSide(b);
-    return out;
+    const entries=Object.entries(byKb).filter(([,v])=>v&&((v.nclex&&(v.nclex.factIds.length||v.nclex.topicIds.length))||(v.cases&&(v.cases.factIds.length||v.cases.topicIds.length))));
+    entries.sort((x,y)=>(y[1].updatedAt||0)-(x[1].updatedAt||0));
+    const trimmed=Object.create(null);
+    for(const [k,v] of entries.slice(0,maxKbs))trimmed[k]=v;
+    return {schemaVersion:1,byKb:trimmed};
+  }
+
+  // v24.0: shared singleton PUT helper handling HTTP 401 session eviction, null-safe 409 conflict payload decryption, and single re-merge retry (removes dead loop scaffolding).
+  async function _putEncryptedSingleton({endpoint,blobKey,label,expectedRev,mergedObj,reMerge,onApplied}){
+    const s=_requireSession();
+    const payload=await _encryptJson(mergedObj,s.encKey,blobKey);
+    const put=await _apiFetch(endpoint,{method:'PUT',token:s.authTokenB64,body:{payload,expectedRev,encVer:2}});
+    if(put.status===401){_session=null;await _clearSessionIdb();throw new Error('Vault session expired.');}
+    if(put.status===409&&put.data&&put.data.current){
+      const rev2=Number(put.data.current.rev)||0;
+      const latest=put.data.current.payload?await _decryptJson(put.data.current.payload,s.encKey,blobKey):null;
+      const reMerged=reMerge(latest,mergedObj);
+      if(typeof onApplied==='function')onApplied(reMerged);
+      const rePayload=await _encryptJson(reMerged,s.encKey,blobKey);
+      const put2=await _apiFetch(endpoint,{method:'PUT',token:s.authTokenB64,body:{payload:rePayload,expectedRev:rev2,encVer:2}});
+      if(put2.status===401){_session=null;await _clearSessionIdb();throw new Error('Vault session expired.');}
+      if(!put2.ok)throw new Error((put2.data&&put2.data.error)||`${label} sync failed on retry.`);
+      return {ok:true,rev:Number(put2.data.rev)||rev2+1,value:reMerged};
+    }
+    if(!put.ok)throw new Error((put.data&&put.data.error)||`${label} sync failed (HTTP ${put.status}).`);
+    return {ok:true,rev:Number(put.data.rev)||expectedRev+1,value:mergedObj};
   }
 
   async function syncLedger(localLedgerObj){
@@ -371,22 +449,11 @@ const SuiteVaultClient=(()=>{
       remoteObj=await _decryptJson(cur.data.payload,s.encKey,blobKey);
     }
     const merged=_mergeLedgers(remoteObj,localLedgerObj);
-    const payload=await _encryptJson(merged,s.encKey,blobKey);
-    for(let attempt=0;attempt<2;attempt++){
-      const put=await _apiFetch('/api/ledger',{method:'PUT',token:s.authTokenB64,body:{payload,expectedRev,encVer:2}});
-      if(put.status===409&&put.data&&put.data.current&&attempt===0){
-        expectedRev=Number(put.data.current.rev)||0;
-        const latest=await _decryptJson(put.data.current.payload,s.encKey,blobKey);
-        const reMerged=_mergeLedgers(latest,merged);
-        const rePayload=await _encryptJson(reMerged,s.encKey,blobKey);
-        const put2=await _apiFetch('/api/ledger',{method:'PUT',token:s.authTokenB64,body:{payload:rePayload,expectedRev,encVer:2}});
-        if(!put2.ok)throw new Error(put2.data.error||'Ledger sync failed on retry.');
-        return {ok:true,rev:Number(put2.data.rev)||expectedRev+1,ledger:reMerged};
-      }
-      if(!put.ok)throw new Error(put.data.error||`Ledger sync failed (HTTP ${put.status}).`);
-      return {ok:true,rev:Number(put.data.rev)||expectedRev+1,ledger:merged};
-    }
-    return {ok:true,rev:expectedRev,ledger:merged};
+    const res=await _putEncryptedSingleton({
+      endpoint:'/api/ledger',blobKey,label:'Ledger',expectedRev,mergedObj:merged,
+      reMerge:(latest,curMerged)=>_mergeLedgers(latest,curMerged),
+    });
+    return {ok:true,rev:res.rev,ledger:res.value};
   }
 
   function collectSyncableSettings(){
@@ -424,30 +491,36 @@ const SuiteVaultClient=(()=>{
       remoteObj=await _decryptJson(cur.data.payload,s.encKey,blobKey);
     }
     const localObj=collectSyncableSettings();
-    const mergedItems={...(remoteObj&&remoteObj.items||{}),...(pushLocal?localObj.items:{})};
-    if(!pushLocal&&remoteObj&&remoteObj.items){
-      for(const k of SUITE_VAULT_SYNCABLE_LS_KEYS){
-        if(!Object.prototype.hasOwnProperty.call(mergedItems,k)&&Object.prototype.hasOwnProperty.call(localObj.items,k)){
-          mergedItems[k]=localObj.items[k];
-        }
-      }
-    }
+    // v24.0: when !pushLocal && !remoteObj on first login, seed from localObj.items instead of pushing an empty {} object (and skip empty PUT when both sides are empty).
+    const remoteItems=(remoteObj&&remoteObj.items&&typeof remoteObj.items==='object')?remoteObj.items:null;
+    const mergedItems=pushLocal
+      ?{...(remoteItems||{}),...localObj.items}
+      :(remoteItems?{...localObj.items,...remoteItems}:{...localObj.items});
     const merged={version:1,updatedAt:new Date().toISOString(),items:mergedItems};
     applySyncableSettings(merged);
-    if(!pushLocal&&remoteObj)return {ok:true,rev:expectedRev,settings:merged};
-    const payload=await _encryptJson(merged,s.encKey,blobKey);
-    const put=await _apiFetch('/api/settings',{method:'PUT',token:s.authTokenB64,body:{payload,expectedRev,encVer:2}});
-    if(put.status===409&&put.data&&put.data.current){
-      const rev2=Number(put.data.current.rev)||0;
-      const latest=await _decryptJson(put.data.current.payload,s.encKey,blobKey);
-      const reMerged={version:1,updatedAt:new Date().toISOString(),items:{...(latest&&latest.items||{}),...mergedItems}};
-      applySyncableSettings(reMerged);
-      const put2=await _apiFetch('/api/settings',{method:'PUT',token:s.authTokenB64,body:{payload:await _encryptJson(reMerged,s.encKey,blobKey),expectedRev:rev2,encVer:2}});
-      if(!put2.ok)throw new Error(put2.data.error||'Settings sync failed on retry.');
-      return {ok:true,rev:Number(put2.data.rev)||rev2+1,settings:reMerged};
+    if(!pushLocal&&(remoteObj||!Object.keys(mergedItems).length))return {ok:true,rev:expectedRev,settings:merged};
+    const res=await _putEncryptedSingleton({
+      endpoint:'/api/settings',blobKey,label:'Settings',expectedRev,mergedObj:merged,
+      reMerge:(latest)=>({version:1,updatedAt:new Date().toISOString(),items:{...((latest&&latest.items)||{}),...mergedItems}}),
+      onApplied:applySyncableSettings,
+    });
+    return {ok:true,rev:res.rev,settings:res.value};
+  }
+
+  // v24.0: authenticated same-origin proxy to pinned NCLEX_PRO_ORIGIN so hosted PWA CSP connect-src never leaks the private NCLEX Pro Worker origin.
+  async function nclexProxyFetch(apiPath,opts={}){
+    const s=_requireSession();
+    const cleanPath=String(apiPath||'');
+    if(!cleanPath.startsWith('/api/'))throw new Error('Invalid NCLEX Pro proxy path.');
+    const hdrs=new Headers(opts&&opts.headers?opts.headers:undefined);
+    const nclexToken=hdrs.get('X-Vault-Token');
+    if(nclexToken){
+      hdrs.delete('X-Vault-Token');
+      hdrs.set('X-Nclex-Vault-Token',nclexToken);
     }
-    if(!put.ok)throw new Error(put.data.error||`Settings sync failed (HTTP ${put.status}).`);
-    return {ok:true,rev:Number(put.data.rev)||expectedRev+1,settings:merged};
+    hdrs.set('X-Vault-Token',s.authTokenB64);
+    const init={...opts,headers:hdrs,credentials:'same-origin',redirect:'error'};
+    return fetch('/api/nclex-proxy'+cleanPath,init);
   }
 
   async function lockVault(){
@@ -456,11 +529,32 @@ const SuiteVaultClient=(()=>{
     await _clearSessionIdb();
     // Wipe sessionStorage secrets (Gemini API key & NCLEX Pro passphrase)
     try{if(typeof sessionStorage!=='undefined'){sessionStorage.removeItem('suite_key');sessionStorage.removeItem('suite_nclex_pass');}}catch{}
-    // Wipe local cached KB IndexedDB & non-secret cached localStorage copies so shared devices stay clean
-    try{if(typeof indexedDB!=='undefined')indexedDB.deleteDatabase('latte-study-suite');}catch{}
+    // Wipe local cached KB IndexedDB & non-secret cached localStorage copies (including latte_recovery-* archives) so shared devices stay clean
+    try{
+      if(typeof indexedDB!=='undefined'){
+        await new Promise((resolve)=>{
+          let done=false;
+          const finish=()=>{if(!done){done=true;resolve();}};
+          const timer=typeof setTimeout==='function'?setTimeout(finish,1000):null;
+          const wrap=()=>{if(timer!=null&&typeof clearTimeout==='function')clearTimeout(timer);finish();};
+          const req=indexedDB.deleteDatabase('latte-study-suite');
+          if(!req){wrap();return;}
+          req.onsuccess=wrap;req.onerror=wrap;req.onblocked=wrap;
+        });
+      }
+    }catch{}
     try{
       if(typeof localStorage!=='undefined'){
-        for(const k of [...SUITE_VAULT_SYNCABLE_LS_KEYS,SUITE_VAULT_ACTIVE_KB_KEY,'latte_gen_fact_ledger_v1','latte_knowledge_snapshot_v2','latte_knowledge_base_v1']){
+        const extraRecovery=[];
+        if(typeof localStorage.length==='number'&&typeof localStorage.key==='function'){
+          for(let i=0;i<localStorage.length;i++){
+            const k=localStorage.key(i);
+            if(typeof k==='string'&&k.startsWith('latte_recovery-'))extraRecovery.push(k);
+          }
+        }else{
+          for(const k of Object.keys(localStorage||{}))if(k.startsWith('latte_recovery-'))extraRecovery.push(k);
+        }
+        for(const k of [...SUITE_VAULT_SYNCABLE_LS_KEYS,SUITE_VAULT_ACTIVE_KB_KEY,'latte_gen_fact_ledger_v1','latte_knowledge_snapshot_v2','latte_knowledge_base_v1',...extraRecovery]){
           localStorage.removeItem(k);
         }
       }
@@ -484,6 +578,7 @@ const SuiteVaultClient=(()=>{
     syncSettings,
     collectSyncableSettings,
     applySyncableSettings,
+    nclexProxyFetch,
     lockVault,
   };
 })();

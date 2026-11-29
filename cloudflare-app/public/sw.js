@@ -1,14 +1,19 @@
-const CACHE = 'suite-pwa-5b77c205';
+const CACHE = 'suite-pwa-5bee95c6';
+// Eager shell precache excludes the ~1 MB PDF.js worker (cached lazily on first PDF upload via LAZY_ASSET_SET).
 const SHELL_ASSETS = [
   '/index.html',
-  '/assets/styles.ee6e5c80.css',
-  '/assets/vendor.9f49e276.js',
-  '/assets/app.04423a7e.js',
-  '/assets/pdf.worker.bd888051.mjs',
+  '/assets/styles.c2b2850e.css',
+  '/assets/vendor.25d909b5.js',
+  '/assets/app.1a845a01.js',
   '/manifest.webmanifest',
   '/icons/icon.svg',
+  '/icons/icon-180.png',
+  '/icons/icon-192.png',
 ];
-const SHELL_ASSET_SET = new Set(SHELL_ASSETS);
+const LAZY_ASSETS = [
+  '/assets/pdf.worker.1baa1844.mjs',
+];
+const CACHEABLE_SET = new Set([...SHELL_ASSETS, ...LAZY_ASSETS]);
 const NETWORK_FIRST_SET = new Set(['/index.html', '/manifest.webmanifest']);
 
 self.addEventListener('install', (event) => {
@@ -20,7 +25,13 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => {
+        // Retain the single most recent prior hashed cache so already-open tabs lazily fetching pdf.worker do not 404 across deploys.
+        const others = keys.filter((k) => k !== CACHE);
+        const hashedOthers = others.filter((k) => /^suite-pwa-[0-9a-f]{8}$/.test(k));
+        const keepPrev = hashedOthers.length ? hashedOthers[hashedOthers.length - 1] : null;
+        return Promise.all(others.filter((k) => k !== keepPrev).map((k) => caches.delete(k)));
+      })
       .then(() => self.clients.claim())
   );
 });
@@ -38,7 +49,12 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
   const cachePath = (req.mode === 'navigate' || url.pathname === '/') ? '/index.html' : url.pathname;
-  if (!SHELL_ASSET_SET.has(cachePath)) return;
+  if (!CACHEABLE_SET.has(cachePath)) {
+    if (url.pathname.startsWith('/assets/')) {
+      event.respondWith(caches.match(req).then((hit) => hit || fetch(req)));
+    }
+    return;
+  }
   const cacheKey = new Request(url.origin + cachePath, { method: 'GET' });
   event.respondWith(
     caches.open(CACHE).then(async (cache) => {

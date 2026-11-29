@@ -11,8 +11,8 @@ const os = require('os');
 const path = require('path');
 const vm = require('vm');
 const {
-  BROWSER_BABEL_OPTIONS,
   MAX_BABEL_SCRIPT_CHARS,
+  transformJsx,
   extractBabelScript,
   astFreeVarCheck,
 } = require('../verify-repo');
@@ -28,10 +28,6 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
     if (b < 0) throw new Error('v21.10 Phase 1 end anchor missing after: ' + start);
     return S.slice(a, b);
   }
-
-  const babelPath = process.env.NSS_BABEL_STANDALONE ||
-    path.join(os.tmpdir(), 'nursing-study-suite-verify', 'node_modules', '@babel', 'standalone', 'babel.js');
-  const Babel = require(babelPath);
 
   // Extract live clusters from shipped HTML
   const N2A = new Function(
@@ -201,7 +197,7 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
   // 5. C4 + H21.4 — Interactive CaseRenderer Bowtie column isolation/caps & Cloze grading
   {
     const crRaw = span('function CaseRenderer({caseStudy:cs}){', '\nfunction GizmoImporter(){');
-    const crJs = Babel.transform(crRaw, BROWSER_BABEL_OPTIONS).code;
+    const crJs = transformJsx(crRaw);
     const hookState = [{ '1-0': false, '1-1': true }, {}];
     const ReactStub = {
       Fragment: Symbol.for('react.fragment'),
@@ -292,12 +288,23 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
     const appEnd = S.indexOf('</script>', appStart);
     const appScript = S.slice(appStart + '<script id="suite-app">'.length, appEnd);
     const mountLine = appScript.slice(Math.max(appScript.lastIndexOf('try{if(!window.React)'), appScript.lastIndexOf('try {'))).trim();
-    const mountJs = Babel.transform(mountLine, BROWSER_BABEL_OPTIONS).code;
+    const mountJs = transformJsx(mountLine);
 
     function runBootScenario({ initialPurify, mountThrows = false }) {
       const appendedBody = [];
       const timeouts = [];
-      const rootNode = { innerHTML: 'loading' };
+      const makeMockEl = (tag) => {
+        const el = {
+          tag, id: '', style: {}, children: [], textContent: '',
+          setAttribute() {},
+          appendChild(n) { this.children.push(n); return n; },
+          removeChild(n) { this.children = this.children.filter(x => x !== n); return n; },
+          get firstChild() { return this.children[0] || null; },
+        };
+        return el;
+      };
+      const rootNode = Object.assign(makeMockEl('div'), { innerHTML: 'loading' });
+      const collectText = (n) => (n ? [n.textContent || '', ...(n.children || []).map(collectText)].join(' ') : '');
       let bootFailCount = 0;
       let mountedRenders = 0;
       const g = {
@@ -326,7 +333,7 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
             if (id === 'latte-sanitizer-halt') return appendedBody.find(n => n.id === id) || null;
             return null;
           },
-          createElement: tag => ({ tag, id: '', style: {}, setAttribute() {}, appendChild() {}, textContent: '' }),
+          createElement: tag => makeMockEl(tag),
           addEventListener() {},
         },
       };
@@ -338,6 +345,7 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
       vm.runInContext(mountJs, ctx);
       return {
         g, rootNode, appendedBody, timeouts,
+        get rootText() { return collectText(rootNode); },
         get bootFailCount() { return bootFailCount; },
         get mountedRenders() { return mountedRenders; },
       };
@@ -356,8 +364,8 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
     t('v21.10 Phase 1 (C5 — DOMPurify boot & mount gate): rejects non-callable DOMPurify, mounts cleanly with valid self-hosted DOMPurify, latches single halt banner against 12s timeout overwrite, and catches mount throws',
       badObj.mountedRenders === 0 && badObj.g.__latteBootFailed === true && badObj.appendedBody.length === 1 &&
       okFb.mountedRenders === 1 && okFb.g.__latteMounted === true &&
-      failFb.mountedRenders === 0 && failFb.appendedBody.length === 1 && failFb.rootNode.innerHTML === 'loading' &&
-      asyncThrow.bootFailCount === 1 && asyncThrow.rootNode.innerHTML.includes('Async mount boom'));
+      failFb.mountedRenders === 0 && failFb.appendedBody.length === 1 && failFb.rootNode.innerHTML === 'loading' && failFb.rootNode.children.length === 0 &&
+      asyncThrow.bootFailCount === 1 && asyncThrow.rootText.includes('Async mount boom'));
   }
 
   // 7. C6 — Persistence fixes: kbRunTx sync-throw + abort-throw, kbCreateSaveQueue SecurityError isolation & head ordering, saveModelSettings, hydration catch, chooseRecovery
@@ -450,13 +458,13 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
 
   // 8. M1 + M2 + H23 — Verifier AST free-identifier gate, UTF-8 Babel byte ceiling, and canonical suiteVersion()
   {
-    const astPass = astFreeVarCheck(S, Babel);
+    const astPass = astFreeVarCheck(S);
     let injectedCaught = false;
     const mutated = S.replace(
       /function FactInspectorDrawer\(\)\s*\{/,
       'function FactInspectorDrawer() { const _badProbe = () => totallyMissingHandlerVar;'
     );
-    try { astFreeVarCheck(mutated, Babel); }
+    try { astFreeVarCheck(mutated); }
     catch (e) { injectedCaught = /totallyMissingHandlerVar/.test(e.message); }
 
     // UTF-8 byte ceiling check: 499,000 chars containing multi-byte em-dashes exceeds 500,000 UTF-8 bytes

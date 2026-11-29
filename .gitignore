@@ -9,6 +9,9 @@
 # Photographs and scans of flashcards (Davis and similar) are the same problem:
 # publisher content, reproduced in full. A card photo is not "just an image".
 *.png
+# Generated deterministic PWA app icons (built by scripts/build.mjs, not study card photos).
+!cloudflare-app/public/icons/icon-180.png
+!cloudflare-app/public/icons/icon-192.png
 *.jpg
 *.jpeg
 *.webp

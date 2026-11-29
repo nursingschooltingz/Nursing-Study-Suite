@@ -4,7 +4,7 @@
 // Deterministic extraction tests against shipped HTML bytes; synthetic clinical fixtures only, zero network calls.
 
 const { extractPromptLiteral } = require('./repo-checks');
-const { extractBabelScript, BROWSER_BABEL_OPTIONS, MAX_BABEL_SCRIPT_CHARS } = require('../verify-repo');
+const { extractBabelScript, transformJsx, MAX_BABEL_SCRIPT_CHARS } = require('../verify-repo');
 
 module.exports = async function runCaseNgnTypesTests(S, t) {
   function span(startAnchor, endAnchor, fromAnchor) {
@@ -412,13 +412,11 @@ module.exports = async function runCaseNgnTypesTests(S, t) {
       pktMd.indexOf('# Case 2 of 2') < pktMd.indexOf('# Answer Key — Case 1 of 2'));
   }
 
-  // 7. Sub-500 KB Babel ceiling & live CaseRenderer VDOM render smoke across all 4 NGN widgets
+  // 7. Sub-500 KB ceiling & live CaseRenderer VDOM render smoke across all 4 NGN widgets
   {
     const babelScript = extractBabelScript(S);
-    const babelPath = process.env.NSS_BABEL_STANDALONE || require('path').join(require('os').tmpdir(), 'nursing-study-suite-verify/node_modules/@babel/standalone/babel.js');
-    const Babel = require(babelPath);
     const crRaw = span('function CaseRenderer({caseStudy:cs}){', '\nfunction GizmoImporter(){');
-    const crJs = Babel.transform(crRaw, BROWSER_BABEL_OPTIONS).code;
+    const crJs = transformJsx(crRaw);
     const states = [{ s: { '1-0': true, '1-1': true, '1-2': true, '1-3': true } }, { s: { '1-0': ['A1', 'A3'], '1-1': ['R1:C1', 'R2:C2'], '1-2': { D1: 'D1A', D2: 'D2B' } } }];
     let si = 0;
     const ReactStub = {

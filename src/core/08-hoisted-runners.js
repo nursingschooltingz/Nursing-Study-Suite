@@ -728,20 +728,40 @@ async function nclexRunInlineWithEnv(env,file,existingQ,signal,track){
     const chunks=nclexChunkText(text,chunkSize,overlap);addLog(`  ${chunks.length} chunks (size: ${chunkSize}, overlap: ${overlap})`);
     setProgress({current:0,total:chunks.length});
     const allQ=[...existingQ],seen=new Set();for(const q of allQ)if(q&&q.question)seen.add(nclexKey(q)); // v15.14: one Set for the run
-    for(let i=0;i<chunks.length;i++){
-      if(signal.aborted)throw new DOMException('Aborted','AbortError');
-      addLog(`  Chunk ${i+1}/${chunks.length}...`);
-      try{
-        track.attempted++;
-        const result=await nclexCallGemini(NCLEX_INLINE_PROMPT+chunks[i],signal);
-        // v18.0 (review L23): JSON that is not an array (an object, a string, a number) was counted as a successful
-        // request that found no questions, so the run could still report Complete. It is a failed chunk now.
-        if(!Array.isArray(result))throw new Error('Model returned JSON that is not a list of questions (chunk skipped)');
-        track.succeeded++;
-        if(Array.isArray(result)&&result.length>0){admit(seen,allQ,result.map(q=>({...q,id:uid()})),track);addLog(`    ✓ ${result.length} found → ${allQ.length} unique`);}else addLog(`    — No questions.`);
-      }catch(e){if(geminiHaltsBatch(e))throw e;track.failed.push(`Chunk ${i+1}`);addLog(`    ⚠ ${e.message}`);} // v17.4: a halting transport error stops the run; ordinary chunk failures are counted
-      setProgress({current:i+1,total:chunks.length});if(i<chunks.length-1)await _sleep(500,signal);
+    // v24.0: run inline extraction chunks with bounded 2-lane concurrency via itemRunPool (removing redundant 500ms sleeps; geminiRequest handles RetryInfo backoff) and admit completed chunks in deterministic order even if a later chunk halts.
+    let doneCount=0,poolErr=null,halted=false;
+    const outcomes=new Array(chunks.length).fill(null);
+    try{
+      await itemRunPool(chunks,2,async(chunk,i)=>{
+        if(halted)return;
+        if(signal.aborted){halted=true;throw new DOMException('Aborted','AbortError');}
+        addLog(`  Chunk ${i+1}/${chunks.length}...`);
+        try{
+          track.attempted++;
+          const result=await nclexCallGemini(NCLEX_INLINE_PROMPT+chunk,signal);
+          // v18.0 (review L23): JSON that is not an array (an object, a string, a number) was counted as a successful
+          // request that found no questions, so the run could still report Complete. It is a failed chunk now.
+          if(!Array.isArray(result))throw new Error('Model returned JSON that is not a list of questions (chunk skipped)');
+          track.succeeded++;
+          outcomes[i]={ok:true,result};
+        }catch(e){
+          if(geminiHaltsBatch(e))halted=true;
+          if(geminiHaltsBatch(e))throw e;
+          addLog(`    ⚠ ${e.message}`);
+          outcomes[i]={ok:false,result:null};
+        }finally{
+          doneCount++;
+          setProgress({current:doneCount,total:chunks.length});
+        }
+      },signal);
+    }catch(err){poolErr=err;}
+    for(let i=0;i<outcomes.length;i++){
+      const o=outcomes[i];
+      if(!o)continue;
+      if(!o.ok){track.failed.push(`Chunk ${i+1}`);continue;}
+      if(Array.isArray(o.result)&&o.result.length>0){admit(seen,allQ,o.result.map(q=>({...q,id:uid()})),track);addLog(`    ✓ ${o.result.length} found → ${allQ.length} unique`);}else addLog(`    — No questions.`);
     }
+    if(poolErr)throw poolErr;
     return allQ;
   }
 

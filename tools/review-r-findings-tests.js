@@ -95,14 +95,15 @@ async function run(S,t){
   /* ── R04/R05/R06 in the shipped inline runner ── */
   const NX=new Function(span(S,'function nclexKey(','const NCLEX_OPTION_GAP=')+';return {nclexKey,nclexAccumulate,nclexAdmitRecord,nclexNewTrack,nclexRunSummary,nclexSummaryLine};')();
   const chunker=new Function(span(S,'function nclexChunkText(','\n  return chunks;\n}')+'\n  return chunks;\n}\n;return nclexChunkText;')();
+  const itemRunPool=new Function(span(S,'async function itemRunPool(','\n// Flattened list of every question')+';return itemRunPool;')();
   const inline=span(S,'  async function runInline(file,existingQ,signal,track){','\n  return runInline(file,existingQ,signal,track);');
   const text=Array.from({length:12},(_,i)=>`Question ${i+1}. Synthetic stem number ${i+1} about a fictional marker. A. one B. two C. three D. four.`).join('\n\n');
   const chunks=chunker(text,300,0).length;
   async function driveInline(responses,{aborted=false}={}){
     const calls=[],published=[],track=NX.nclexNewTrack();
     const admit=(seen,allQ,records,tr)=>{NX.nclexAccumulate(seen,allQ,records,tr);published.push(allQ.length);};
-    const factory=new Function('addLog','iRangeOn','iRanges','nclexExtractPageRange','extractPdfTextSpaced','nclexChunkText','chunkSize','overlap','setProgress','nclexKey','nclexCallGemini','NCLEX_INLINE_PROMPT','admit','uid','geminiHaltsBatch','_sleep','return '+inline);
-    const runInline=factory(()=>{},false,[],async()=>'',async()=>text,chunker,300,0,()=>{},NX.nclexKey,async prompt=>{calls.push(prompt);const r=responses[calls.length-1];if(r instanceof Error)throw r;return r===undefined?[]:r;},'PROMPT ',admit,()=>'id-'+(calls.length+published.length),halts,async()=>{});
+    const factory=new Function('addLog','iRangeOn','iRanges','nclexExtractPageRange','extractPdfTextSpaced','nclexChunkText','chunkSize','overlap','setProgress','nclexKey','nclexCallGemini','NCLEX_INLINE_PROMPT','admit','uid','geminiHaltsBatch','_sleep','itemRunPool','return '+inline);
+    const runInline=factory(()=>{},false,[],async()=>'',async()=>text,chunker,300,0,()=>{},NX.nclexKey,async prompt=>{calls.push(prompt);const r=responses[calls.length-1];if(r instanceof Error)throw r;return r===undefined?[]:r;},'PROMPT ',admit,()=>'id-'+(calls.length+published.length),halts,async()=>{},itemRunPool);
     let failure=null,allQ=null;
     try{allQ=await runInline({name:'synthetic.pdf'},[],{aborted},track);}catch(e){failure=e;}
     return {calls,published,track,failure,allQ};

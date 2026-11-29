@@ -592,6 +592,7 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
   .app,.workspace,.workspace-body,.wb-results,.setup-scroll{display:block!important;overflow:visible!important;height:auto!important;}
 }
 /* v24.0 (Option C): Hosted Encrypted Vault Lock Screen & Cloud Sync Controls */
+.suite-boot-status{max-width:720px;margin:60px auto;padding:24px;color:var(--text-dim);font-family:var(--font-ui);font-size:13px;}
 .suite-vault-overlay{position:fixed;inset:0;z-index:900;background:var(--bg-deep);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto;}
 .suite-vault-card{width:100%;max-width:460px;background:var(--bg-surface);border:1px solid var(--border);border-radius:14px;padding:28px 30px;box-shadow:0 14px 40px rgba(0,0,0,0.08);}
 .suite-vault-badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:600;background:var(--accent-soft,rgba(20,90,115,0.09));color:var(--accent);margin-bottom:14px;}

@@ -25,7 +25,7 @@ module.exports = async function runV240ProductionHardeningTests(S, t) {
     span('function parseAndNumberPoints(', '// 2. Formatted string to inject') + '\n' +
     span('/* ── COURSE ANALYZER PURE HELPERS (v21.9) ── */', '/* ── END COURSE ANALYZER PURE HELPERS ── */');
   const syncCode =
-    span('function genLedgerKbKey(', 'function GenLedgerControl(') + '\n' +
+    span('function genLedgerKbKey(', '/* ── END NCLEX PRO & LEDGER CORE ── */') + '\n' +
     span('function ngSplitNumbered(', '// v15.17: immutable arrays retain') + '\n' +
     span('function ngAnswerLabels(', '\nfunction ngWorksheetQuestionIssues(') + '\n' +
     span('const NCLEX_PRO_DEFAULT_URL=', '</script>\n<script id="suite-app">');
@@ -379,5 +379,196 @@ module.exports = async function runV240ProductionHardeningTests(S, t) {
       promptDoc.includes('what it should say') &&
       promptDoc.includes('the guideline, the issuing body, and the year') &&
       promptDoc.includes('search_web'));
+
+    // 11. Critical/High review regressions: H6 prose-answer MCQ + Ordering steps JSON export, H5 bootFail DOM escaping, H7 Name clash + CSS parity, C2 hosted lifecycle guards
+    const proseExtracted = [
+      { id: 'ext-p1', question: 'Priority med action?\nA. Hold IV\nB. Give morphine\nC. Check temp\nD. Reassess later', correct_answer: 'B. Administer a 2 mg dose slowly', rationale: 'Relieves pain safely.' },
+      { id: 'ext-p2', question: 'Next nursing step?\nA. Wait\nB. Call lab\nC. Elevate HOB\nD. Discharge', correct_answer: '(C) Give a 4 mL flush and elevate HOB', rationale: 'Improves oxygenation.' },
+      { id: 'ext-p3', question: 'Correct choice?\nA. First\nB. Second\nC. Third\nD. Fourth', correct_answer: 'Option B is correct because a 2 mg dose is safe', rationale: 'Therapeutic range.' },
+    ];
+    const prosePro = syncHelpers.nclexProConvertExtractedQuestions(proseExtracted, { setName: 'Prose Test' });
+    const ordWs = {
+      questions: ['1. Order the steps for IV insertion:\n____ Apply tourniquet\n____ Cleanse site\n____ Insert catheter'],
+      answers: ['1. Answer: 1 -> 2 -> 3 (Tier 1) [CJMM: Take Action]\nCorrect sequence prevents infection (fact-1).'],
+    };
+    const ordRaw = JSON.parse(syncHelpers.ngWorksheetExportJson(ordWs, [], kbSample));
+    t('v24.0 (H6 — Extractor prose answers & Ordering JSON export): leading-label parsing keeps prose MCQs single-answer and Ordering exports parsed.steps',
+      prosePro.items.length === 3 &&
+      prosePro.items[0].t === 'mcq' && prosePro.items[0].cor === 1 &&
+      prosePro.items[1].t === 'mcq' && prosePro.items[1].cor === 2 &&
+      prosePro.items[2].t === 'mcq' && prosePro.items[2].cor === 1 &&
+      ordRaw.questions.length === 1 && ordRaw.questions[0].type === 'Ordering' && ordRaw.questions[0].options.length === 3);
+
+    const bootSrc = fs.readFileSync(path.join(__dirname, '..', 'src', '00-boot-guard.js'), 'utf8');
+    let capturedTexts = [];
+    const mkNode = () => ({ attrs: {}, children: [], textContent: '', setAttribute(k, v) { this.attrs[k] = v; }, appendChild(c) { this.children.push(c); }, removeChild(c) { this.children = this.children.filter(x => x !== c); }, get firstChild() { return this.children[0] || null; } });
+    const mockRoot = mkNode();
+    const bootWin = { DOMPurify: { sanitize: s => s, isSupported: true }, React: {}, ReactDOM: {}, marked: {}, pdfjsLib: {}, addEventListener() {} };
+    const bootDoc = { getElementById: id => (id === 'root' ? mockRoot : null), createElement: () => mkNode() };
+    new Function('window', 'document', 'setTimeout', bootSrc)(bootWin, bootDoc, () => 0);
+    bootWin.__latteBootFail('<img src=x onerror=alert(1)>');
+    const collectText = (n) => { if (n.textContent) capturedTexts.push(n.textContent); for (const ch of (n.children || [])) collectText(ch); };
+    collectText(mockRoot);
+    t('v24.0 (H5 — DOM-safe bootFail): bootFail uses textContent without root.innerHTML injection',
+      !bootSrc.includes('root.innerHTML') &&
+      capturedTexts.includes('<img src=x onerror=alert(1)>') &&
+      mockRoot.children.length === 1);
+
+    const { findNameClashFiles } = require('./repo-checks');
+    const cssSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'styles.css'), 'utf8');
+    t('v24.0 (H7 — CSS parity & Name clash guard): src/styles.css defines .suite-boot-status and source/tooling dirs have zero Proton Drive Name clashes',
+      cssSrc.includes('.suite-boot-status{') && findNameClashFiles(path.join(__dirname, '..')).length === 0);
+
+    t('v24.0 (C2 — Hosted PWA lifecycle): App shell decouples nclexProUrl from hydrateFromCloud, gates boot on hydrated, rehydrates settings, and resets saveQueue cleanly on lock',
+      S.includes('nclexProUrlRef.current') &&
+      S.includes('if(isHostedVault&&hydrated&&!bootCheckedRef.current)') &&
+      S.includes('rehydrateSettingsFromStorage()') &&
+      S.includes('saveQueue.current=freshQueue;'));
+
+    // 12. Medium & Low code-review hardening (NSS-M1..M8, NSS-L1..L4)
+    const pairMod = new Function(
+      span('function nclexStripStemPrefix(', 'function nclexRepairOptions(') + '\n' +
+      span('function nclexMergePairs(', 'function nclexBatchPairs(') +
+      '\nreturn { nclexMergePairs };'
+    )();
+    const mergedUnnum = pairMod.nclexMergePairs([], [
+      { number: 0, question: 'First unnumbered respiratory question?', answer: 'A', matched: true },
+      { number: 0, question: 'Second unnumbered cardiac question?', answer: 'B', matched: true },
+    ]);
+    t('v24.0 (NSS-M1 — Unnumbered split pairing): nclexMergePairs keeps multiple number:0 AI pairs distinct and split runner hoists unnumSeq outside window loop',
+      mergedUnnum.pairs.length === 2 && mergedUnnum.added === 2 &&
+      mergedUnnum.pairs[0].question.includes('respiratory') && mergedUnnum.pairs[1].question.includes('cardiac') &&
+      S.includes("let unnumSeq=0;\n        for(const part of winParts){"));
+
+    const modelMod = new Function(
+      span('const MODEL_SETTINGS_KEY=', '\nconst ConfigCtx=') +
+      '\nreturn { loadModelSettings, MODEL_SETTINGS_KEY };'
+    )();
+    const mkStore = (obj) => ({ getItem: () => JSON.stringify(obj) });
+    const clampedCarbonNeon = modelMod.loadModelSettings(mkStore({ schemaVersion: 3, neonModel: 'gemini-4-carbon', neonLevel: 'xhigh', hydrogenModel: 'gemini-4-hydrogen', hydrogenLevel: 'xhigh' }));
+    const clampedCarbonHydro = modelMod.loadModelSettings(mkStore({ schemaVersion: 3, neonModel: 'gemini-4-neon', neonLevel: 'xhigh', hydrogenModel: 'gemini-4-carbon', hydrogenLevel: 'xhigh' }));
+    const clampedArgonHydro = modelMod.loadModelSettings(mkStore({ schemaVersion: 3, neonModel: 'gemini-4-neon', neonLevel: 'xhigh', hydrogenModel: 'gemini-4-argon', hydrogenLevel: 'xhigh' }));
+    t('v24.0 (NSS-M7 — Carbon & Hydrogen xhigh clamping): loadModelSettings clamps xhigh -> high for Carbon and Argon on both slots while preserving xhigh on Neon and Hydrogen',
+      clampedCarbonNeon.neonLevel === 'high' && clampedCarbonNeon.hydrogenLevel === 'xhigh' &&
+      clampedCarbonHydro.neonLevel === 'xhigh' && clampedCarbonHydro.hydrogenLevel === 'high' &&
+      clampedArgonHydro.hydrogenLevel === 'high');
+
+    const rootDir = path.join(__dirname, '..');
+    const vendorEntrySrc = fs.readFileSync(path.join(rootDir, 'src', 'vendor-entry.js'), 'utf8');
+    const buildScriptSrc = fs.readFileSync(path.join(rootDir, 'scripts', 'build.mjs'), 'utf8');
+    const pwaIndexSrc = fs.readFileSync(path.join(rootDir, 'cloudflare-app', 'public', 'index.html'), 'utf8');
+    const pwaSwSrc = fs.readFileSync(path.join(rootDir, 'cloudflare-app', 'public', 'sw.js'), 'utf8');
+    const icon180 = fs.readFileSync(path.join(rootDir, 'cloudflare-app', 'public', 'icons', 'icon-180.png'));
+    const icon192 = fs.readFileSync(path.join(rootDir, 'cloudflare-app', 'public', 'icons', 'icon-192.png'));
+    const isPng = (b) => b.length > 64 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47;
+    t('v24.0 (NSS-M2/M5/L4 — Modern PDF.js, deterministic build, root-relative PWA assets, lazy worker SW & PNG icons): zero legacy pdfjs, OS-normalized gzip, lazy pdf.worker SW & valid icons',
+      !vendorEntrySrc.includes('legacy/build') && vendorEntrySrc.includes('pdfjs-dist/build/pdf.mjs') &&
+      !buildScriptSrc.includes('legacy/build') && buildScriptSrc.includes('pdfWorkerGz[9] = 0x03') &&
+      pwaIndexSrc.includes('href="/assets/') && pwaIndexSrc.includes('src="/assets/') &&
+      pwaIndexSrc.includes('href="/icons/icon-180.png"') &&
+      pwaSwSrc.includes('LAZY_ASSETS') && pwaSwSrc.includes('/^suite-pwa-[0-9a-f]{8}$/') &&
+      isPng(icon180) && isPng(icon192));
+
+    const { parseMeasurementArgs } = require('./repo-checks');
+    const rejectsOut = (rel) => {
+      try { parseMeasurementArgs(['--dry-run', '--out', path.join(rootDir, rel)], 'neia'); return false; }
+      catch (err) { return /cannot overwrite/i.test(String(err && err.message)); }
+    };
+    const sharedUiSrc = fs.readFileSync(path.join(rootDir, 'src', 'ui', '01-shared-components.jsx'), 'utf8');
+    t('v24.0 (NSS-M8/L3 — Delete confirm, shared ngBuildQuestionFactMap & --out src/ guard): SuiteCloudKbModal confirms delete, fact map deduplicated, and --out blocks src/scripts/cloudflare-app',
+      sharedUiSrc.includes('window.confirm') &&
+      S.includes('function ngBuildQuestionFactMap(') &&
+      (S.match(/ngBuildQuestionFactMap\(/g) || []).length >= 3 &&
+      rejectsOut('src/leak.json') && rejectsOut('scripts/leak.json') && rejectsOut('cloudflare-app/leak.json'));
+
+    const inlineRunnerMod = new Function(
+      span('async function itemRunPool(', '\n// Flattened list of every question') + '\n' +
+      span('function nclexKey(', 'const NCLEX_OPTION_GAP=') + '\n' +
+      span('async function nclexRunInlineWithEnv(', '\nfunction nclexFormatExportTxt(') + '\n' +
+      'const NCLEX_INLINE_PROMPT="";const extractPdfTextSpaced=async()=>"src";const nclexChunkText=()=>["c1","c2"];const geminiHaltsBatch=()=>false;const uid=()=>"u1";\n' +
+      'return { nclexRunInlineWithEnv, nclexAccumulate, nclexNewTrack };'
+    )();
+    let inFlight = 0, maxInFlight = 0;
+    const inlineOut = await inlineRunnerMod.nclexRunInlineWithEnv({
+      addLog: () => {}, iRangeOn: false, iRanges: [], chunkSize: 100, overlap: 0, setProgress: () => {},
+      admit: (seen, allQ, recs, tr) => inlineRunnerMod.nclexAccumulate(seen, allQ, recs, tr),
+      nclexCallGemini: async (prompt) => {
+        inFlight++; if (inFlight > maxInFlight) maxInFlight = inFlight;
+        // Chunk 1 finishes slower than Chunk 2 to prove deterministic order preservation
+        await new Promise(r => setTimeout(r, prompt.endsWith('c1') ? 25 : 5));
+        inFlight--;
+        return [{ question: prompt.endsWith('c1') ? 'Q-First' : 'Q-Second' }];
+      },
+    }, { name: 'doc.pdf' }, [], new AbortController().signal, inlineRunnerMod.nclexNewTrack());
+    const splitSrc = span('function nclexRunSplitWithEnv(', '\nfunction n2aConvertTextWithEnv(');
+    const gizmoSrc = span('function gizmoRunAiConvertWithEnv(', '\n  return runAiConvert();\n}');
+    t('v24.0 (NSS-L2 — Bounded 2-lane runner concurrency): inline/split/gizmo use itemRunPool(2) with zero 500ms sleeps and preserve deterministic chunk ordering',
+      maxInFlight === 2 &&
+      inlineOut.length === 2 && inlineOut[0].question === 'Q-First' && inlineOut[1].question === 'Q-Second' &&
+      !splitSrc.includes('_sleep(500') && splitSrc.includes('itemRunPool(batches,2,') &&
+      gizmoSrc.includes('itemRunPool(slices,2,'));
+
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+    const allDeps = { ...(pkgJson.dependencies || {}), ...(pkgJson.devDependencies || {}) };
+    t('v24.0 (NSS-L4 — Exact dependency pins): package.json pins all dependency versions without caret or tilde ranges',
+      Object.keys(allDeps).length >= 7 && Object.values(allDeps).every(v => /^\d+\.\d+\.\d+$/.test(String(v))));
+
+    // NSS-L4: dedicated clinical Markdown verification against marked@18.3.0
+    const { marked } = require('marked');
+    const clinicalMd = [
+      '## Heart Failure Clinical Table',
+      '',
+      '| Lab | Normal | Critical Action |',
+      '| --- | --- | --- |',
+      '| **Potassium** | 3.5–5.0 mEq/L | Hold `furosemide` if `<3.0` |',
+      '| **BNP** | <100 pg/mL | Assess lung sounds |',
+      '',
+      '> **Slope Red Flag:** Sudden weight gain >2 lb in 24 h.',
+      '',
+      '- Primary assessments',
+      '  - Auscultate bibasilar crackles',
+      '  - Check peripheral edema',
+      '',
+      '<div class="pagebreak"></div>',
+      '',
+      '<details><summary>NP Bridge</summary><p>RAAS activation worsens afterload.</p></details>',
+      '',
+      'See [AHA Guideline](https://example.org/aha-hf).',
+    ].join('\n');
+    const renderedMd = marked.parse(clinicalMd);
+    t('v24.0 (NSS-L4 — marked@18.3.0 clinical Markdown rendering): parses GFM lab tables, nested lists, blockquotes, pagebreak divs, details, and links cleanly',
+      allDeps.marked === '18.3.0' &&
+      typeof allDeps.acorn === 'string' &&
+      renderedMd.includes('<table>') && renderedMd.includes('<thead>') &&
+      renderedMd.includes('<th>Critical Action</th>') && renderedMd.includes('<td><strong>Potassium</strong></td>') &&
+      renderedMd.includes('<code>furosemide</code>') &&
+      renderedMd.includes('<blockquote>') &&
+      (renderedMd.match(/<ul>/g) || []).length >= 2 &&
+      renderedMd.includes('<div class="pagebreak"></div>') &&
+      renderedMd.includes('<details><summary>NP Bridge</summary>') &&
+      renderedMd.includes('<a href="https://example.org/aha-hf">AHA Guideline</a>'));
+
+    // NSS-L3 & NSS-M7: core/UI separation, zero-Babel local verifier, and 131,072 Gemini 4 long-decode ceiling
+    const syncCoreSrc = fs.readFileSync(path.join(rootDir, 'src', 'core', '09-nclex-pro-sync.js'), 'utf8');
+    const extractedUiSrc = fs.readFileSync(path.join(rootDir, 'src', 'ui', '01b-nclex-pro-ui.jsx'), 'utf8');
+    const verifyRepoSrc = fs.readFileSync(path.join(rootDir, 'verify-repo.js'), 'utf8');
+    const { astFreeVarCheck } = require('../verify-repo');
+    const freeOk = astFreeVarCheck('<script>\nfunction ok(x){ const y = x + 1; return y; }\n</script>');
+    let caughtFree = false;
+    try { astFreeVarCheck('<script>\nfunction bad(){ return totallyUndeclaredVar123; }\n</script>'); }
+    catch (err) { caughtFree = /totallyUndeclaredVar123/.test(String(err && err.message)); }
+    const capMatch = S.match(/GEMINI_OUTPUT_CAP=(\d+),NEON_OUTPUT_CAP=(\d+),ARGON_OUTPUT_CAP=(\d+);/);
+    t('v24.0 (NSS-L3 & NSS-M7 — Core/UI extraction, zero-Babel esbuild+acorn verifier & 131,072 cap): 09-nclex-pro-sync has zero React.createElement, 01b-nclex-pro-ui holds extracted UI, verify-repo has zero scratch Babel setup and catches undeclared free vars, and Gemini 4 caps are 131072',
+      !syncCoreSrc.includes('React.createElement') &&
+      extractedUiSrc.includes('function GenLedgerControl(') &&
+      extractedUiSrc.includes('function NclexProWeakTagBridge(') &&
+      extractedUiSrc.includes('function AnkiNclexProSyncButtons(') &&
+      extractedUiSrc.includes('function KbPointAuditBanner(') &&
+      extractedUiSrc.includes('function KbTrapAuditBanner(') &&
+      !verifyRepoSrc.includes('BABEL_SHA256') &&
+      !verifyRepoSrc.includes('NSS_BABEL_STANDALONE') &&
+      !verifyRepoSrc.includes('--setup-babel') &&
+      freeOk && freeOk.blocksChecked === 1 && caughtFree &&
+      Boolean(capMatch) && capMatch[1] === '131072' && capMatch[2] === '131072' && capMatch[3] === '131072');
   }
 };

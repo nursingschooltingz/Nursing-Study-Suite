@@ -172,7 +172,7 @@ function SuiteVaultLockOverlay({status,error,onUnlock,onRefresh}){
   );
 }
 
-function SuiteCloudKbModal({kbs,busy,error,onClose,onPull,onDelete,onPushCurrent,onRefresh,hasLocalKb}){
+function SuiteCloudKbModal({kbs,busy,error,conflict,onResolveConflict,onClose,onPull,onDelete,onPushCurrent,onRefresh,hasLocalKb}){
   return(
     <div className="suite-cloud-modal" role="dialog" aria-modal="true" aria-label="Encrypted Cloud Knowledge Bases" onClick={e=>{if(e.target===e.currentTarget)onClose();}}>
       <div className="suite-cloud-dialog">
@@ -182,6 +182,16 @@ function SuiteCloudKbModal({kbs,busy,error,onClose,onPull,onDelete,onPushCurrent
         </div>
         <p style={{fontSize:12,color:'var(--text-dim)',margin:'0 0 12px',lineHeight:1.5}}>All Knowledge Bases, Ledger entries, and Settings are encrypted client-side with AES-256-GCM before leaving your browser. Gemini API keys are never uploaded.</p>
         {error&&<div className="suite-vault-err" style={{marginBottom:10}}>{error}</div>}
+        {conflict&&typeof onResolveConflict==='function'&&(
+          <div style={{padding:'10px 12px',marginBottom:12,borderRadius:8,border:'1px solid var(--danger-border,rgba(180,35,24,0.28))',background:'var(--danger-bg,rgba(180,35,24,0.06))'}}>
+            <div style={{fontWeight:600,fontSize:12.5,marginBottom:6}}>Sync conflict on "{conflict.kbId}" (remote rev {conflict.currentRev})</div>
+            <div style={{fontSize:11.5,color:'var(--text-dim)',marginBottom:8}}>Another device updated this Knowledge Base in the cloud. Choose whether to load the remote copy or overwrite the cloud with your local workspace.</div>
+            <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+              <button type="button" className="btn-primary" style={{fontSize:12}} disabled={busy} onClick={()=>onResolveConflict('pull')}>↓ Load Remote (rev {conflict.currentRev})</button>
+              <button type="button" className="btn-danger" style={{fontSize:12}} disabled={busy} onClick={()=>onResolveConflict('overwrite')}>↑ Overwrite Cloud with Local</button>
+            </div>
+          </div>
+        )}
         <div style={{display:'flex',gap:8,flexWrap:'wrap',marginBottom:12}}>
           {hasLocalKb&&<button type="button" className="btn-primary" disabled={busy} onClick={onPushCurrent}>{busy?'Syncing…':'↑ Sync Active KB + Ledger + Settings'}</button>}
           <button type="button" className="btn-secondary" disabled={busy} onClick={onRefresh}>↻ Refresh List</button>
@@ -196,7 +206,7 @@ function SuiteCloudKbModal({kbs,busy,error,onClose,onPull,onDelete,onPushCurrent
             </div>
             <div style={{display:'flex',gap:6,flexShrink:0}}>
               <button type="button" className="btn-secondary" style={{padding:'4px 9px',fontSize:12}} disabled={busy} onClick={()=>onPull(item.id)}>Load</button>
-              <button type="button" className="btn-danger" style={{padding:'4px 9px',fontSize:12}} disabled={busy} onClick={()=>onDelete(item.id)}>Delete</button>
+              <button type="button" className="btn-danger" style={{padding:'4px 9px',fontSize:12}} disabled={busy} onClick={()=>{if(typeof window==='undefined'||typeof window.confirm!=='function'||window.confirm(`Delete "${item.label?.title||item.id}" from Cloudflare Vault?`))onDelete(item.id);}}>Delete</button>
             </div>
           </div>
         ))}

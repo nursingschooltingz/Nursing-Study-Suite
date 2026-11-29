@@ -767,19 +767,24 @@ function nclexRunSplitWithEnv({addLog,qRanges,aRanges,nclexCallGemini,batchSize,
         const qStep=Math.ceil(qText.length/W)||1,aStep=Math.ceil(aText.length/W)||1;
         const grab=(s,step,w)=>s.slice(Math.max(0,Math.floor(w*step-step*0.1)),Math.ceil((w+1)*step+step*0.1));
         const byNum=new Map();
-        for(let w=0;w<W;w++){
-          if(signal.aborted)throw new DOMException('Aborted','AbortError');
+        // v24.0: run AI pairing windows with bounded 2-lane concurrency (no hardcoded 500ms sleep) and merge in deterministic window order with hoisted unnumSeq so unnumbered questions across windows never collide.
+        const winIdxs=Array.from({length:W},(_,idx)=>idx);
+        let pairHalted=false;
+        const winParts=await itemRunPool(winIdxs,2,async(w)=>{
+          if(pairHalted)return null;
+          if(signal.aborted){pairHalted=true;throw new DOMException('Aborted','AbortError');}
           const qs=grab(qText,qStep,w),as=grab(aText,aStep,w);
-          if(!qs.trim()&&!as.trim())continue;
+          if(!qs.trim()&&!as.trim())return null;
           if(W>1)addLog('  pairing window '+(w+1)+'/'+W+'...');
           // v19.0: isolate per-window non-halting errors so one malformed pairing window does not discard all other windows.
-          let part;
-          try{part=await nclexCallGemini(NCLEX_AI_PAIR_PROMPT+qs+'\n\nANSWERS SECTION:\n'+as,signal);}
-          catch(we){if(geminiHaltsBatch(we))throw we;track.notes.push('AI pairing window '+(w+1)+' failed: '+we.message);addLog(`  ⚠ AI pairing window ${w+1} failed: ${we.message}`);if(w<W-1)await _sleep(500,signal);continue;}
+          try{return await nclexCallGemini(NCLEX_AI_PAIR_PROMPT+qs+'\n\nANSWERS SECTION:\n'+as,signal);}
+          catch(we){if(geminiHaltsBatch(we)){pairHalted=true;throw we;}track.notes.push('AI pairing window '+(w+1)+' failed: '+we.message);addLog(`  ⚠ AI pairing window ${w+1} failed: ${we.message}`);return null;}
+        },signal);
+        let unnumSeq=0;
+        for(const part of winParts){
           if(!Array.isArray(part))continue;
-          let unnumSeq=0;
           for(const r of part){
-            // v19.0 + v24.0: normalize string question numbers like "Q12" or "#12", and assign unique negative keys for missing/non-numeric numbers so multiple unnumbered questions never collide on 0.
+            // v19.0 + v24.0: normalize string question numbers like "Q12" or "#12", and assign unique synthetic keys for missing/non-numeric numbers so multiple unnumbered questions never collide on 0.
             const rawNumStr=String(r&&r.number!=null?r.number:'').trim().replace(/^(?:q(?:uestion)?\s*#?\s*|#\s*)/i,'');
             const parsedNum=/^\d+$/.test(rawNumStr)?Number(rawNumStr):0;
             const mapKey=parsedNum>0?parsedNum:('unnum-'+(++unnumSeq));
@@ -791,7 +796,6 @@ function nclexRunSplitWithEnv({addLog,qRanges,aRanges,nclexCallGemini,batchSize,
             // answer was lost. Length now decides only between copies that are equally matched.
             if(!prev||(!prev.matched&&row.matched)||(row.matched===prev.matched&&row.question.length>prev.question.length))byNum.set(mapKey,row);
           }
-          if(w<W-1)await _sleep(500,signal);
         }
         const aiResult=[...byNum.values()].sort((x,y)=>x.number-y.number);
         // v17.4: union by question number (nclexMergePairs) instead of replace-if-larger / fill-answers-otherwise.
@@ -810,28 +814,49 @@ function nclexRunSplitWithEnv({addLog,qRanges,aRanges,nclexCallGemini,batchSize,
     addLog(`Sending ${batches.length} batches of ~${batchSize} to ${model}...`);
     setProgress({current:0,total:batches.length});
     const allQ=[...existingQ],seen=new Set();for(const q of allQ)if(q&&q.question)seen.add(nclexKey(q)); // v15.14: one Set for the run
-    for(let i=0;i<batches.length;i++){
-      if(signal.aborted)throw new DOMException('Aborted','AbortError');
-      const batch=batches[i];addLog(`  Batch ${i+1}/${batches.length} (Q#${batch[0].number}–#${batch[batch.length-1].number})...`);
-      try{
-        track.attempted++;
-        const result=await nclexCallGemini(NCLEX_SPLIT_PROMPT+nclexPairsToText(batch),signal);
-        if(!Array.isArray(result))throw new Error('Model returned JSON that is not a list of questions (batch skipped)'); // v18.0 (review L23): as in inline mode
-        track.succeeded++;
-        if(Array.isArray(result)&&result.length>0){
-          // v15.15: put the choices back from the page when the model returned a bare stem.
-          // The batch still holds each question's verbatim source text, so this costs nothing
-          // and invents nothing.
-          const srcByNum=new Map(batch.map(p=>[Number(p.number),p.question]));
-          // v19.0 + v24.0: normalize string question_number ("Q12", "#12") only when non-empty digits (prevent Number('')===0 bogus collisions with srcByNum/unmatchedNums).
-          const fixed=result.map(q=>{const rawS=String(q&&q.question_number!=null?q.question_number:'').trim().replace(/^(?:q(?:uestion)?\s*#?\s*|#\s*)/i,'');const n=/^\d+$/.test(rawS)?Number(rawS):NaN;return q&&typeof q==='object'&&Number.isFinite(n)&&n>0?{...q,question_number:n}:q;}).map(q=>nclexRepairOptions(q,q&&Number(q.question_number)>0?srcByNum.get(Number(q.question_number)):undefined)).map(q=>q&&typeof q==='object'&&Number(q.question_number)>0&&unmatchedNums.has(Number(q.question_number))?{...q,answer_unmatched:true}:q);
-          const nRepaired=fixed.filter(q=>q&&q.options_repaired).length;
-          admit(seen,allQ,fixed.map(q=>({...q,id:uid()})),track);
-          addLog(`    ✓ ${result.length} → ${allQ.length} unique${nRepaired?` (${nRepaired} choice list${nRepaired!==1?'s':''} restored from the page)`:''}`);
-        }else addLog(`    — No output.`);
-      }catch(e){if(geminiHaltsBatch(e))throw e;track.failed.push(`Batch ${i+1}`);addLog(`    ⚠ ${e.message}`);}
-      setProgress({current:i+1,total:batches.length});if(i<batches.length-1)await _sleep(500,signal);
+    // v24.0: run split batches with bounded 2-lane concurrency (no hardcoded 500ms sleep; geminiRequest handles RetryInfo backoff) and admit completed batches in deterministic order even if a later batch halts.
+    let doneCount=0,poolErr=null,batchHalted=false;
+    const batchOutcomes=new Array(batches.length).fill(null);
+    try{
+      await itemRunPool(batches,2,async(batch,i)=>{
+        if(batchHalted)return;
+        if(signal.aborted){batchHalted=true;throw new DOMException('Aborted','AbortError');}
+        addLog(`  Batch ${i+1}/${batches.length} (Q#${batch[0].number}–#${batch[batch.length-1].number})...`);
+        try{
+          track.attempted++;
+          const result=await nclexCallGemini(NCLEX_SPLIT_PROMPT+nclexPairsToText(batch),signal);
+          if(!Array.isArray(result))throw new Error('Model returned JSON that is not a list of questions (batch skipped)'); // v18.0 (review L23): as in inline mode
+          track.succeeded++;
+          batchOutcomes[i]={ok:true,batch,result};
+        }catch(e){
+          if(geminiHaltsBatch(e))batchHalted=true;
+          if(geminiHaltsBatch(e))throw e;
+          addLog(`    ⚠ ${e.message}`);
+          batchOutcomes[i]={ok:false,batch,result:null};
+        }finally{
+          doneCount++;
+          setProgress({current:doneCount,total:batches.length});
+        }
+      },signal);
+    }catch(err){poolErr=err;}
+    for(let i=0;i<batchOutcomes.length;i++){
+      const o=batchOutcomes[i];
+      if(!o)continue;
+      if(!o.ok){track.failed.push(`Batch ${i+1}`);continue;}
+      const {batch,result}=o;
+      if(Array.isArray(result)&&result.length>0){
+        // v15.15: put the choices back from the page when the model returned a bare stem.
+        // The batch still holds each question's verbatim source text, so this costs nothing
+        // and invents nothing.
+        const srcByNum=new Map(batch.map(p=>[Number(p.number),p.question]));
+        // v19.0 + v24.0: normalize string question_number ("Q12", "#12") only when non-empty digits (prevent Number('')===0 bogus collisions with srcByNum/unmatchedNums).
+        const fixed=result.map(q=>{const rawS=String(q&&q.question_number!=null?q.question_number:'').trim().replace(/^(?:q(?:uestion)?\s*#?\s*|#\s*)/i,'');const n=/^\d+$/.test(rawS)?Number(rawS):NaN;return q&&typeof q==='object'&&Number.isFinite(n)&&n>0?{...q,question_number:n}:q;}).map(q=>nclexRepairOptions(q,q&&Number(q.question_number)>0?srcByNum.get(Number(q.question_number)):undefined)).map(q=>q&&typeof q==='object'&&Number(q.question_number)>0&&unmatchedNums.has(Number(q.question_number))?{...q,answer_unmatched:true}:q);
+        const nRepaired=fixed.filter(q=>q&&q.options_repaired).length;
+        admit(seen,allQ,fixed.map(q=>({...q,id:uid()})),track);
+        addLog(`    ✓ ${result.length} → ${allQ.length} unique${nRepaired?` (${nRepaired} choice list${nRepaired!==1?'s':''} restored from the page)`:''}`);
+      }else addLog(`    — No output.`);
     }
+    if(poolErr)throw poolErr;
     return allQ;
   }
   return runSplit(_file,_existingQ,_signal,_track);
@@ -1389,45 +1414,66 @@ function gizmoRunAiConvertWithEnv({canRun,preparedInput,aiBatchSize,abortRef,set
     const converted=[],runWarnings=[...preparedInput.warnings];
     let halted=false;
     try{
-      for(let ci=0;ci<totalChunks;ci++){
-        if(ac.signal.aborted)throw new DOMException('Aborted','AbortError');
-        const slice=inputCards.slice(ci*batchLen,(ci+1)*batchLen);
-        logLine('Chunk '+(ci+1)+'/'+totalChunks+' — cards '+slice[0].index+'–'+slice[slice.length-1].index+'...');
-        const payload=JSON.stringify(slice.map(c=>({index:c.index,rawFront:c.rawFront,rawBack:c.rawBack})));
-        try{
-          // v21.6: hoist static GIZMO_CONVERT_PROMPT into systemInstruction for Gemini implicit prefix caching, stream SSE keep-alives, and enforce JSON Schema.
-          const respText=await callGemini(cfg.apiKey,model,[{text:'INPUT_CARDS:\n'+payload}],{
-            thinkingLevel:toolLevel,
-            signal:ac.signal,
-            retries:3,
-            stream:true,
-            systemInstruction,
-            generationConfig:{responseMimeType:'application/json',responseJsonSchema}
-          });
+      // v24.0: execute Gizmo AI conversion chunks across 2 bounded lanes via itemRunPool while preserving deterministic card ordering and partial-run survival on halting errors.
+      const slices=Array.from({length:totalChunks},(_,ci)=>inputCards.slice(ci*batchLen,(ci+1)*batchLen));
+      const chunkResults=new Array(totalChunks).fill(null);
+      let doneChunks=0,haltedErr=null,haltedChunkIdx=-1;
+      try{
+        await itemRunPool(slices,2,async(slice,ci)=>{
+          if(haltedErr)return;
           if(ac.signal.aborted)throw new DOMException('Aborted','AbortError');
-          const parsed=extractJSON(respText);
-          const reconciled=gizmoReconcileChunk(slice,parsed);
-          converted.push(...reconciled.cards);
-          runWarnings.push(...reconciled.warnings);
-          logLine('Chunk '+(ci+1)+'/'+totalChunks+' complete — '+reconciled.cards.length+' card(s)'+(reconciled.repairedCount?' ('+reconciled.repairedCount+' verified/repaired in code)':'')+'.');
-        }catch(chunkErr){
-          if(chunkErr?.name==='AbortError'||ac.signal.aborted)throw chunkErr;
-          if(geminiHaltsBatch(chunkErr)){
-            halted=true;
-            const msg='Halted on chunk '+(ci+1)+'/'+totalChunks+': '+(chunkErr.message||String(chunkErr));
-            logLine('⚠ '+msg);
-            if(!converted.length)throw chunkErr;
-            runWarnings.push(msg+' — showing '+converted.length+' completed card(s) from chunks 1–'+ci+'.');
-            break;
+          logLine('Chunk '+(ci+1)+'/'+totalChunks+' — cards '+slice[0].index+'–'+slice[slice.length-1].index+'...');
+          const payload=JSON.stringify(slice.map(c=>({index:c.index,rawFront:c.rawFront,rawBack:c.rawBack})));
+          try{
+            // v21.6: hoist static GIZMO_CONVERT_PROMPT into systemInstruction for Gemini implicit prefix caching, stream SSE keep-alives, and enforce JSON Schema.
+            const respText=await callGemini(cfg.apiKey,model,[{text:'INPUT_CARDS:\n'+payload}],{
+              thinkingLevel:toolLevel,
+              signal:ac.signal,
+              retries:3,
+              stream:true,
+              systemInstruction,
+              generationConfig:{responseMimeType:'application/json',responseJsonSchema}
+            });
+            if(ac.signal.aborted)throw new DOMException('Aborted','AbortError');
+            const parsed=extractJSON(respText);
+            const reconciled=gizmoReconcileChunk(slice,parsed);
+            chunkResults[ci]={cards:reconciled.cards,warnings:reconciled.warnings};
+            logLine('Chunk '+(ci+1)+'/'+totalChunks+' complete — '+reconciled.cards.length+' card(s)'+(reconciled.repairedCount?' ('+reconciled.repairedCount+' verified/repaired in code)':'')+'.');
+          }catch(chunkErr){
+            if(chunkErr?.name==='AbortError'||ac.signal.aborted)throw chunkErr;
+            if(geminiHaltsBatch(chunkErr)){
+              haltedErr=chunkErr;haltedChunkIdx=ci;
+              throw chunkErr;
+            }
+            // Non-halting JSON/truncation error on one chunk: preserve deterministic verbatim output for this chunk rather than losing student cards.
+            const fallbackCards=slice.map(src=>{const d=gizmoDeterministicCard(src);return {index:src.index,lineNumber:src.lineNumber,front:d.front,back:d.back,blankCount:d.blankCount};});
+            const warnMsg='Chunk '+(ci+1)+'/'+totalChunks+' AI response failed ('+(chunkErr.message||String(chunkErr))+'); preserved deterministic verbatim formatting for cards '+slice[0].index+'–'+slice[slice.length-1].index+'.';
+            chunkResults[ci]={cards:fallbackCards,warnings:[warnMsg]};
+            logLine('⚠ '+warnMsg);
+          }finally{
+            doneChunks++;
+            setProgress({current:doneChunks,total:totalChunks});
           }
-          // Non-halting JSON/truncation error on one chunk: preserve deterministic verbatim output for this chunk rather than losing student cards.
-          const fallbackCards=slice.map(src=>{const d=gizmoDeterministicCard(src);return {index:src.index,lineNumber:src.lineNumber,front:d.front,back:d.back,blankCount:d.blankCount};});
-          converted.push(...fallbackCards);
-          const warnMsg='Chunk '+(ci+1)+'/'+totalChunks+' AI response failed ('+(chunkErr.message||String(chunkErr))+'); preserved deterministic verbatim formatting for cards '+slice[0].index+'–'+slice[slice.length-1].index+'.';
-          runWarnings.push(warnMsg);
-          logLine('⚠ '+warnMsg);
-        }
-        setProgress({current:ci+1,total:totalChunks});
+        },ac.signal);
+      }catch(poolErr){
+        if(poolErr?.name==='AbortError'||ac.signal.aborted)throw poolErr;
+        if(!haltedErr&&geminiHaltsBatch(poolErr))haltedErr=poolErr;
+        if(!haltedErr)throw poolErr;
+      }
+      let completedChunks=0;
+      for(let ci=0;ci<totalChunks;ci++){
+        const cr=chunkResults[ci];
+        if(!cr)continue;
+        converted.push(...cr.cards);
+        runWarnings.push(...cr.warnings);
+        completedChunks++;
+      }
+      if(haltedErr){
+        halted=true;
+        const msg='Halted on chunk '+((haltedChunkIdx>=0?haltedChunkIdx:completedChunks)+1)+'/'+totalChunks+': '+(haltedErr.message||String(haltedErr));
+        logLine('⚠ '+msg);
+        if(!converted.length)throw haltedErr;
+        runWarnings.push(msg+' — showing '+converted.length+' completed card(s) from '+completedChunks+' completed chunk(s).');
       }
       const totalBlanks=converted.reduce((s,c)=>s+(c.blankCount||0),0);
       const outName=(preparedInput.outBase||'gizmo')+'_gizmo.txt';

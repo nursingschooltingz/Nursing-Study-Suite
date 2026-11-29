@@ -11,6 +11,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import zlib from 'node:zlib';
@@ -19,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
-const BUILD_DIR = path.join(APP_DIR, '.vault_build');
+const ROLLBACK_DIR = path.join(os.tmpdir(), 'nursing-study-suite-rollback');
 
 export const SUITE_AUTH_PREFIX = 'suite-auth-v2:';
 export const SUITE_ENC_PREFIX = 'suite-enc-v2:';
@@ -115,14 +116,35 @@ function runWrangler(args, stdinText = null) {
   if (res.status !== 0) throw new Error(`wrangler ${args.join(' ')} exited with status ${res.status}`);
 }
 
-async function postWithSecretPropagationRetry(url, init, maxAttempts = 6) {
+export function encryptRollbackSnapshot(snapshot, passphrase, iterations = DEFAULT_ITERATIONS) {
+  const salt = crypto.randomBytes(32);
+  const key = crypto.pbkdf2Sync(String(passphrase), Buffer.concat([Buffer.from('suite-rollback-v1:', 'utf8'), salt]), iterations, 32, 'sha256');
+  const payload = encryptSuiteBlobV2(snapshot, key, 'rollback:v1');
+  return JSON.stringify({ format: 'suite-rollback-enc-v1', iterations, salt: salt.toString('base64'), payload }, null, 2);
+}
+
+export function decryptRollbackSnapshot(rawText, passphrase) {
+  const parsed = JSON.parse(String(rawText || ''));
+  if (parsed && parsed.format === 'suite-rollback-enc-v1') {
+    const salt = Buffer.from(parsed.salt, 'base64');
+    const iters = Number(parsed.iterations) || DEFAULT_ITERATIONS;
+    const key = crypto.pbkdf2Sync(String(passphrase), Buffer.concat([Buffer.from('suite-rollback-v1:', 'utf8'), salt]), iters, 32, 'sha256');
+    return decryptSuiteBlobV2(parsed.payload, key, 'rollback:v1');
+  }
+  if (parsed && Array.isArray(parsed.kbs)) return parsed; // Backwards-compatible read of legacy plaintext rollback snapshot
+  throw new Error('Unrecognized rollback snapshot format.');
+}
+
+async function postWithSecretPropagationRetry(url, init, maxAttempts = 6, initialDelayMs = 5000) {
+  // Wait briefly before first probe so edge secret propagation does not burn the operator IP's DO auth_failures rate limit.
+  if (initialDelayMs > 0) await new Promise(r => setTimeout(r, initialDelayMs));
   let lastRes = null;
   for (let i = 0; i < maxAttempts; i++) {
     const res = await fetch(url, init);
     lastRes = res;
     if (res.ok) return res;
     if (res.status !== 401 && res.status !== 503) return res;
-    await new Promise(r => setTimeout(r, 2500));
+    await new Promise(r => setTimeout(r, 3000));
   }
   return lastRes;
 }
@@ -159,9 +181,13 @@ async function main() {
   const argv = process.argv.slice(2);
   let rawUrl = '';
   let rotate = false;
+  let restoreFrom = '';
+  let keepBackup = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--worker-url' && argv[i + 1]) rawUrl = argv[++i];
     else if (argv[i] === '--rotate') rotate = true;
+    else if (argv[i] === '--restore-from' && argv[i + 1]) restoreFrom = argv[++i];
+    else if (argv[i] === '--keep-backup') keepBackup = true;
   }
 
   console.log('\n🔐 P-LATE Nursing Study Suite — Encrypted Vault v2 Passphrase Setup\n');
@@ -175,17 +201,23 @@ async function main() {
   const meta = await metaRes.json();
 
   let snapshot = null;
-  if (meta.initialized) {
+  let backupFile = null;
+  if (restoreFrom) {
+    if (!fs.existsSync(restoreFrom)) throw new Error(`Rollback snapshot not found: ${restoreFrom}`);
+    const snapPass = await promptHidden('Enter passphrase that encrypted the rollback snapshot: ');
+    snapshot = decryptRollbackSnapshot(fs.readFileSync(restoreFrom, 'utf8'), snapPass);
+    console.log(`✓ Decrypted rollback snapshot (${(snapshot.kbs || []).length} KB(s)).`);
+  } else if (meta.initialized) {
     if (!rotate) {
       throw new Error('This Study Suite vault is ALREADY initialized. Re-run with `--rotate` to safely rotate your passphrase without losing synced KBs.');
     }
     const oldPass = await promptHidden('Enter CURRENT Study Suite passphrase: ');
     console.log('\nFetching & decrypting existing cloud KBs, Ledger, and Settings...');
     snapshot = await prefetchAllBlobs(workerUrl, oldPass, meta);
-    fs.mkdirSync(BUILD_DIR, { recursive: true, mode: 0o700 });
-    const backupFile = path.join(BUILD_DIR, `suite-rollback-${Date.now()}.json`);
-    fs.writeFileSync(backupFile, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', mode: 0o600 });
-    console.log(`✓ Local 0600 rollback snapshot saved to ${backupFile} (${snapshot.kbs.length} KB(s)).`);
+    fs.mkdirSync(ROLLBACK_DIR, { recursive: true, mode: 0o700 });
+    backupFile = path.join(ROLLBACK_DIR, `suite-rollback-${Date.now()}.enc.json`);
+    fs.writeFileSync(backupFile, encryptRollbackSnapshot(snapshot, oldPass), { encoding: 'utf8', mode: 0o600 });
+    console.log(`✓ Encrypted rollback snapshot saved outside repo to ${backupFile} (${snapshot.kbs.length} KB(s)).`);
   }
 
   const pass1 = await promptHidden('Choose NEW Study Suite passphrase (>= 16 chars, separate from NCLEX Pro): ');
@@ -212,34 +244,34 @@ async function main() {
     }),
   });
   if (!saltRes || !saltRes.ok) {
-    throw new Error(`POST /api/admin/init-salts failed (${saltRes ? saltRes.status : 'no response'}).`);
+    throw new Error(`POST /api/admin/init-salts failed (${saltRes ? saltRes.status : 'no response'}).${backupFile ? ` Encrypted rollback preserved at ${backupFile}.` : ''}`);
   }
 
   if (snapshot) {
     console.log('Re-encrypting and uploading KBs, Ledger, and Settings under new passphrase...');
     const headers = { 'Content-Type': 'application/json', 'X-Vault-Token': newKeys.authTokenB64 };
-    for (const item of snapshot.kbs) {
+    for (const item of (snapshot.kbs || [])) {
       const payload = encryptSuiteBlobV2(item.kb, newKeys.encKey, `kb:${item.id}`);
       const labelEnc = item.label ? encryptSuiteBlobV2(item.label, newKeys.encKey, `kb_label:${item.id}`) : null;
       const r = await fetch(`${workerUrl}/api/kb/${encodeURIComponent(item.id)}`, {
         method: 'PUT', headers, body: JSON.stringify({ payload, labelEnc, forceReset: true, encVer: 2 }),
       });
       if (!r.ok) throw new Error(`Failed re-uploading KB ${item.id} (HTTP ${r.status})`);
-      // Verify roundtrip decrypt
-      const v = await (await fetch(`${workerUrl}/api/kb/${encodeURIComponent(item.id)}`, { headers: { 'X-Vault-Token': newKeys.authTokenB64 } })).json();
+      const vRes = await fetch(`${workerUrl}/api/kb/${encodeURIComponent(item.id)}`, { headers: { 'X-Vault-Token': newKeys.authTokenB64 }, cache: 'no-store' });
+      if (!vRes.ok) throw new Error(`Failed verifying KB ${item.id} (HTTP ${vRes.status})`);
+      const v = await vRes.json();
       decryptSuiteBlobV2(v.payload, newKeys.encKey, `kb:${item.id}`);
     }
-    if (snapshot.ledger) {
-      const r = await fetch(`${workerUrl}/api/ledger`, {
-        method: 'PUT', headers, body: JSON.stringify({ payload: encryptSuiteBlobV2(snapshot.ledger, newKeys.encKey, 'ledger:v1'), forceReset: true, encVer: 2 }),
+    for (const [slot, ep, blobKey] of [['ledger', '/api/ledger', 'ledger:v1'], ['settings', '/api/settings', 'settings:v1']]) {
+      if (!snapshot[slot]) continue;
+      const r = await fetch(`${workerUrl}${ep}`, {
+        method: 'PUT', headers, body: JSON.stringify({ payload: encryptSuiteBlobV2(snapshot[slot], newKeys.encKey, blobKey), forceReset: true, encVer: 2 }),
       });
-      if (!r.ok) throw new Error(`Failed re-uploading ledger (HTTP ${r.status})`);
-    }
-    if (snapshot.settings) {
-      const r = await fetch(`${workerUrl}/api/settings`, {
-        method: 'PUT', headers, body: JSON.stringify({ payload: encryptSuiteBlobV2(snapshot.settings, newKeys.encKey, 'settings:v1'), forceReset: true, encVer: 2 }),
-      });
-      if (!r.ok) throw new Error(`Failed re-uploading settings (HTTP ${r.status})`);
+      if (!r.ok) throw new Error(`Failed re-uploading ${slot} (HTTP ${r.status})`);
+      const vRes = await fetch(`${workerUrl}${ep}`, { headers: { 'X-Vault-Token': newKeys.authTokenB64 }, cache: 'no-store' });
+      if (!vRes.ok) throw new Error(`Failed verifying ${slot} (HTTP ${vRes.status})`);
+      const v = await vRes.json();
+      decryptSuiteBlobV2(v.payload, newKeys.encKey, blobKey);
     }
   }
 
@@ -251,7 +283,10 @@ async function main() {
     await new Promise(r => setTimeout(r, 2000));
   }
   if (!verified) {
-    throw new Error('Post-setup verification failed after waiting for edge propagation.');
+    throw new Error(`Post-setup verification failed after waiting for edge propagation.${backupFile ? ` Encrypted rollback preserved at ${backupFile}.` : ''}`);
+  }
+  if (backupFile && !keepBackup) {
+    try { fs.unlinkSync(backupFile); console.log('✓ Cleaned up temporary encrypted rollback snapshot.'); } catch {}
   }
 
   console.log(`\n✅ Study Suite Encrypted Vault is READY at ${workerUrl}`);

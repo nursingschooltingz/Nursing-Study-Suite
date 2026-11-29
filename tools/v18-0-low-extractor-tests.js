@@ -16,10 +16,11 @@ const ABC=(stem,n)=>stem+'\nA. Choice '+n+'a\nB. Choice '+n+'b\nC. Choice '+n+'c
 module.exports=async function run(S,t){
   const N=new Function(span(S,'const NCLEX_OPTION_GAP=','/* ── END NCLEX EXTRACTOR PURE HELPERS ── */')+
     ';return {nclexSplitStemOptions,nclexRepairOptions,nclexMergePairs,nclexPairQA,nclexBatchPairs,nclexPairsToText};')();
+  const itemRunPool=new Function(span(S,'async function itemRunPool(','\n// Flattened list of every question')+';return itemRunPool;')();
 
   /* ── L18: the pairing-window merge never trades a matched row for an unmatched one ── */
-  const windowBlock=span(S,'          for(const r of part){','\n          if(w<W-1)');
-  const merge=part=>{const byNum=new Map();new Function('byNum','part',windowBlock)(byNum,part);return byNum;};
+  const windowBlock=span(S,'          for(const r of part){','\n        }\n        const aiResult=');
+  const merge=part=>{const byNum=new Map();new Function('byNum','part','let unnumSeq=0;\n'+windowBlock)(byNum,part);return byNum;};
   const seam=merge([{number:3,question:'Which action is first?',answer:'B. Because airway comes first.'},{number:3,question:'Which action is first? A. one B. two (a longer seam copy with no answer)',answer:''}]).get(3);
   const fuller=merge([{number:4,question:'Short stem',answer:''},{number:4,question:'Short stem, longer copy',answer:''}]).get(4);
   const answered=merge([{number:5,question:'A longer copy without an answer',answer:''},{number:5,question:'Shorter',answer:'A'}]).get(5);
@@ -67,7 +68,7 @@ module.exports=async function run(S,t){
       nclexExtractPageRange:async(_f,start)=>start===1?qText:'1. Answer: A\n2. Answer: B\n3. Answer: C\n',
       nclexPairQA:N.nclexPairQA,nclexMergePairs:N.nclexMergePairs,nclexBatchPairs:N.nclexBatchPairs,nclexPairsToText:N.nclexPairsToText,nclexRepairOptions:N.nclexRepairOptions,
       nclexCallGemini:async()=>replies[call++],NCLEX_AI_PAIR_PROMPT:'',NCLEX_SPLIT_PROMPT:'',batchSize:8,model:'synthetic-model',
-      _sleep:async()=>{},geminiHaltsBatch:()=>false,setProgress:()=>{},nclexKey:q=>String(q.question),
+      _sleep:async()=>{},itemRunPool,geminiHaltsBatch:()=>false,setProgress:()=>{},nclexKey:q=>String(q.question),
       admit:(_seen,allQ,records)=>{allQ.push(...records);kept.push(...records);},uid:()=>'synthetic-id'});
     const track={attempted:0,succeeded:0,failed:[],notes:[],review:0};
     await runSplit({name:'synthetic.pdf'},[],new AbortController().signal,track);
@@ -85,7 +86,7 @@ module.exports=async function run(S,t){
     addLog:()=>{},iRangeOn:false,iRanges:[],nclexExtractPageRange:async()=>'',extractPdfTextSpaced:async()=>'synthetic text',
     nclexChunkText:()=>['chunk one','chunk two','chunk three'],chunkSize:3000,overlap:800,setProgress:()=>{},nclexKey:q=>String(q.question),
     nclexCallGemini:(()=>{const replies=[{questions:[{question:'Hidden?'}]},'not a list',[]];let call=0;return async()=>replies[call++];})(),
-    NCLEX_INLINE_PROMPT:'',geminiHaltsBatch:()=>false,admit:(_seen,allQ,records)=>{allQ.push(...records);},uid:()=>'synthetic-id',_sleep:async()=>{}});
+    NCLEX_INLINE_PROMPT:'',itemRunPool,geminiHaltsBatch:()=>false,admit:(_seen,allQ,records)=>{allQ.push(...records);},uid:()=>'synthetic-id',_sleep:async()=>{}});
   const inlineTrack={attempted:0,succeeded:0,failed:[]};
   await runInline({name:'synthetic.pdf'},[],new AbortController().signal,inlineTrack);
   t('L23: inline mode counts object and string JSON replies as failed chunks, and an empty array as a success',

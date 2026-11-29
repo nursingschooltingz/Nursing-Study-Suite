@@ -45,14 +45,11 @@ function createRuntime(context){
 }
 
 function loadDrawer(S,React,document){
-  const {PRIVATE_TOOL_ROOT}=require('../verify-repo');
-  const priv=path.join(PRIVATE_TOOL_ROOT,'node_modules/@babel/standalone/babel.js');
-  const babelPath=process.env.NSS_BABEL_STANDALONE||(require('fs').existsSync(priv)?priv:path.join(os.tmpdir(),'nursing-study-suite-verify/node_modules/@babel/standalone/babel.js'));
-  const Babel=require(babelPath);
+  const {transformJsx}=require('../verify-repo');
   const constants=span(S,'const TOOL_PROFILE_DEFAULTS={','\n};')+'\n'+span(S,'const PROFILE_ROWS=[','\n];');
   const component=span(S,'function ConfigSidebar({onClose,activeTool}){','\n  );\n}\n');
   const prelude='const {useState,useRef,useCallback,useEffect,useMemo,useContext}=React;const ConfigCtx={};function useConfig(){return useContext(ConfigCtx);}\n';
-  const code=Babel.transform(prelude+constants+'\n'+component+'\nreturn ConfigSidebar;',{presets:['react'],parserOpts:{allowReturnOutsideFunction:true}}).code;
+  const code=transformJsx(prelude+constants+'\n'+component+'\nreturn ConfigSidebar;',{allowReturnOutsideFunction:true});
   return new Function('React','document',code)(React,document);
 }
 

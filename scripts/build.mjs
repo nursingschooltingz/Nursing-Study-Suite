@@ -35,6 +35,7 @@ export const CORE_MODULES = [
 
 export const UI_MODULES = [
   '01-shared-components.jsx',
+  '01b-nclex-pro-ui.jsx',
   '02-course-and-kb-tools.jsx',
   '03-priority-and-anki-tools.jsx',
   '04-nclex-and-case-tools.jsx',
@@ -58,6 +59,71 @@ const SUITE_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192
   <circle cx="144" cy="48" r="14" fill="#5cc8b4"/>
 </svg>\n`;
 
+// Pure-Node deterministic PNG generator (zero external deps, cross-OS identical RFC 1950 deflate) for iOS apple-touch-icon & PWA manifest.
+function makeDeterministicSuiteIconPng(size) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const tBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([tBuf, data])), 0);
+    return Buffer.concat([lenBuf, tBuf, data, crcBuf]);
+  };
+  const stride = 1 + size * 3;
+  const raw = Buffer.alloc(stride * size);
+  const bg = [0x17, 0x38, 0x4d];
+  const teal = [0x5c, 0xc8, 0xb4];
+  const frame = [0x30, 0x6b, 0x72];
+  const fg = [0xf7, 0xf4, 0xec];
+  for (let y = 0; y < size; y++) {
+    const rowOff = y * stride;
+    raw[rowOff] = 0; // filter None
+    const ny = y / size;
+    for (let x = 0; x < size; x++) {
+      const nx = x / size;
+      let col = bg;
+      const inFrame = nx >= 0.08 && nx <= 0.92 && ny >= 0.08 && ny <= 0.92;
+      const onBorder = inFrame && (nx <= 0.105 || nx >= 0.895 || ny <= 0.105 || ny >= 0.895);
+      if (onBorder) col = frame;
+      // Crisp centered letter "P" glyph in normalized coordinates
+      const pStem = nx >= 0.34 && nx <= 0.46 && ny >= 0.25 && ny <= 0.76;
+      const pTop = nx >= 0.34 && nx <= 0.64 && ny >= 0.25 && ny <= 0.36;
+      const pMid = nx >= 0.34 && nx <= 0.64 && ny >= 0.47 && ny <= 0.57;
+      const pRight = nx >= 0.56 && nx <= 0.67 && ny >= 0.28 && ny <= 0.54;
+      if (pStem || pTop || pMid || pRight) col = fg;
+      // Top-right teal accent dot
+      const dx = nx - 0.75, dy = ny - 0.25;
+      if (dx * dx + dy * dy <= 0.072 * 0.072) col = teal;
+      const off = rowOff + 1 + x * 3;
+      raw[off] = col[0]; raw[off + 1] = col[1]; raw[off + 2] = col[2];
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw, { level: 9 })),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+const SUITE_ICON_180_PNG = makeDeterministicSuiteIconPng(180);
+const SUITE_ICON_192_PNG = makeDeterministicSuiteIconPng(192);
+
 const MANIFEST_JSON = JSON.stringify({
   name: 'P-LATE Nursing Study Suite',
   short_name: 'P-LATE Suite',
@@ -68,22 +134,28 @@ const MANIFEST_JSON = JSON.stringify({
   background_color: '#f5f2eb',
   theme_color: '#17384d',
   icons: [
+    { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
     { src: '/icons/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' },
   ],
 }, null, 2) + '\n';
 
 function buildPwaSw(buildHash, { stylesRel, vendorRel, appRel, workerRel }) {
   return `const CACHE = 'suite-pwa-${buildHash}';
+// Eager shell precache excludes the ~1 MB PDF.js worker (cached lazily on first PDF upload via LAZY_ASSET_SET).
 const SHELL_ASSETS = [
   '/index.html',
   '/${stylesRel}',
   '/${vendorRel}',
   '/${appRel}',
-  '/${workerRel}',
   '/manifest.webmanifest',
   '/icons/icon.svg',
+  '/icons/icon-180.png',
+  '/icons/icon-192.png',
 ];
-const SHELL_ASSET_SET = new Set(SHELL_ASSETS);
+const LAZY_ASSETS = [
+  '/${workerRel}',
+];
+const CACHEABLE_SET = new Set([...SHELL_ASSETS, ...LAZY_ASSETS]);
 const NETWORK_FIRST_SET = new Set(['/index.html', '/manifest.webmanifest']);
 
 self.addEventListener('install', (event) => {
@@ -95,7 +167,13 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => {
+        // Retain the single most recent prior hashed cache so already-open tabs lazily fetching pdf.worker do not 404 across deploys.
+        const others = keys.filter((k) => k !== CACHE);
+        const hashedOthers = others.filter((k) => /^suite-pwa-[0-9a-f]{8}$/.test(k));
+        const keepPrev = hashedOthers.length ? hashedOthers[hashedOthers.length - 1] : null;
+        return Promise.all(others.filter((k) => k !== keepPrev).map((k) => caches.delete(k)));
+      })
       .then(() => self.clients.claim())
   );
 });
@@ -113,7 +191,12 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
   const cachePath = (req.mode === 'navigate' || url.pathname === '/') ? '/index.html' : url.pathname;
-  if (!SHELL_ASSET_SET.has(cachePath)) return;
+  if (!CACHEABLE_SET.has(cachePath)) {
+    if (url.pathname.startsWith('/assets/')) {
+      event.respondWith(caches.match(req).then((hit) => hit || fetch(req)));
+    }
+    return;
+  }
   const cacheKey = new Request(url.origin + cachePath, { method: 'GET' });
   event.respondWith(
     caches.open(CACHE).then(async (cache) => {
@@ -142,7 +225,7 @@ self.addEventListener('fetch', (event) => {
 }
 
 export async function buildSuite({ checkOnly = false } = {}) {
-  // 1. Bundle self-hosted vendor libraries (React 18.3.1, ReactDOM 18.3.1, marked 15, DOMPurify 3.5, pdfjs-dist 4.10.38)
+  // 1. Bundle self-hosted vendor libraries (React 18.3.1, ReactDOM 18.3.1, marked 18.3.0, DOMPurify 3.5.0, pdfjs-dist 4.10.38)
   const vendorRes = await esbuild.build({
     entryPoints: [path.join(SRC_DIR, 'vendor-entry.js')],
     bundle: true,
@@ -158,14 +241,16 @@ export async function buildSuite({ checkOnly = false } = {}) {
   const vendorHash = shortHash(vendorCode);
   const vendorRel = `assets/vendor.${vendorHash}.js`;
 
-  // 2. Self-hosted pdfjs-dist 4.10.38 legacy ESM worker
-  const pdfWorkerPath = path.join(REPO_ROOT, 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.worker.min.mjs');
+  // 2. Self-hosted pdfjs-dist 4.10.38 modern ESM worker (matching chrome110/safari16/firefox110 build target)
+  const pdfWorkerPath = path.join(REPO_ROOT, 'node_modules', 'pdfjs-dist', 'build', 'pdf.worker.min.mjs');
   if (!fs.existsSync(pdfWorkerPath)) throw new Error(`Missing pdf.worker.min.mjs at ${pdfWorkerPath}`);
   const pdfWorkerBytes = fs.readFileSync(pdfWorkerPath);
   const pdfWorkerHash = shortHash(pdfWorkerBytes);
   const workerRel = `assets/pdf.worker.${pdfWorkerHash}.mjs`;
-  // Deterministic gzip (mtime=0 via Node zlib) for standalone offline HTML embedding
-  const pdfWorkerGzB64 = zlib.gzipSync(pdfWorkerBytes, { level: 9 }).toString('base64');
+  // Cross-OS deterministic gzip: normalize RFC 1952 OS header byte (offset 9) to 0x03 (Unix) so Windows and Linux/macOS emit identical base64.
+  const pdfWorkerGz = zlib.gzipSync(pdfWorkerBytes, { level: 9 });
+  if (pdfWorkerGz.length > 9) pdfWorkerGz[9] = 0x03;
+  const pdfWorkerGzB64 = pdfWorkerGz.toString('base64');
 
   // 3. Read authored sources (LF-only)
   const releaseHistory = readLf(path.join(SRC_DIR, 'release-history.html')).trimEnd();
@@ -250,7 +335,7 @@ export async function buildSuite({ checkOnly = false } = {}) {
 
   const pwaBootPrelude = [
     'window.__SUITE_HOSTED_PWA__=true;',
-    `window.__SUITE_PDF_WORKER_URL__=${JSON.stringify(workerRel)};`,
+    `window.__SUITE_PDF_WORKER_URL__=${JSON.stringify('/' + workerRel)};`,
     `if(typeof navigator!=='undefined'&&'serviceWorker'in navigator&&typeof location!=='undefined'&&location.protocol==='https:'){window.addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{});},{once:true});}`,
   ].join('\n');
 
@@ -277,13 +362,14 @@ export async function buildSuite({ checkOnly = false } = {}) {
     '<meta name="apple-mobile-web-app-title" content="P-LATE Suite">',
     '<link rel="manifest" href="/manifest.webmanifest">',
     '<link rel="icon" type="image/svg+xml" href="/icons/icon.svg">',
-    `<link rel="stylesheet" href="${stylesRel}">`,
+    '<link rel="apple-touch-icon" sizes="180x180" href="/icons/icon-180.png">',
+    `<link rel="stylesheet" href="/${stylesRel}">`,
     '<title>P-LATE Study Suite — Encrypted Cloud PWA</title>',
     '</head>',
     '<body>',
     '<div id="root"><div id="boot-status" role="status" class="suite-boot-status">Loading P-LATE Study Suite…</div></div>',
-    `<script defer src="${vendorRel}"></script>`,
-    `<script defer src="${appRel}"></script>`,
+    `<script defer src="/${vendorRel}"></script>`,
+    `<script defer src="/${appRel}"></script>`,
     '</body>',
     '</html>',
     '',
@@ -309,6 +395,8 @@ export async function buildSuite({ checkOnly = false } = {}) {
       ['sw.js', pwaSwJs],
       ['manifest.webmanifest', MANIFEST_JSON],
       ['icons/icon.svg', SUITE_ICON_SVG],
+      ['icons/icon-180.png', SUITE_ICON_180_PNG],
+      ['icons/icon-192.png', SUITE_ICON_192_PNG],
     ]),
   };
 

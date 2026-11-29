@@ -9,6 +9,7 @@ module.exports = async function runV232UpdatesTests(S, t) {
   const headSource = S.slice(0, babelStart);
   const inlineBlocks = [...headSource.matchAll(/^<script(?:\s+id="suite-(?:boot|core)")?>([\s\S]*?)^<\/script>/gm)].map(m => m[1]);
   if (inlineBlocks.length < 2) throw new Error('v23.2 tests: expected >= 2 plain script blocks');
+  const nclexUiBlock = extractSpan(S, '/* ── BEGIN NCLEX PRO & TOOL UI COMPONENTS ── */', '/* ── END NCLEX PRO & TOOL UI COMPONENTS ── */');
 
   const noop = () => {};
   const makeMockStorage = () => {
@@ -60,6 +61,7 @@ module.exports = async function runV232UpdatesTests(S, t) {
   g.window = g;
   const ctx = vm.createContext(g);
   inlineBlocks.forEach((code, idx) => vm.runInContext(code, ctx, { filename: 'v232-plain-' + (idx + 1) + '.js', timeout: 10000 }));
+  vm.runInContext(nclexUiBlock, ctx, { filename: 'v232-nclex-ui.js', timeout: 10000 });
 
   const E = vm.runInContext(
     '({suiteVersion,CASE_STUDY_JSON_SCHEMA,buildCaseStudyJsonSchema,caseNormalizeParsedNgnFields,caseParseThresholds,caseAuditTextValues,validateCaseStudy,buildFactIndex,' +

@@ -32,10 +32,8 @@ export function parseAllowedOrigin(raw) {
   }
 }
 
-export function buildSecurityHeaders(env = {}) {
-  const nclexOrigin = parseAllowedOrigin(env && env.NCLEX_PRO_ORIGIN);
-  const connectSources = ["'self'", 'https://generativelanguage.googleapis.com'];
-  if (nclexOrigin) connectSources.push(nclexOrigin);
+// v24.0: never embed private NCLEX_PRO_ORIGIN in unauthenticated CSP connect-src; hosted PWA syncs to NCLEX Pro via authenticated same-origin /api/nclex-proxy/*.
+export function buildSecurityHeaders() {
   return Object.freeze({
     'Strict-Transport-Security': 'max-age=63072000; includeSubDomains',
     'X-Content-Type-Options': 'nosniff',
@@ -57,7 +55,7 @@ export function buildSecurityHeaders(env = {}) {
       "font-src 'self' data:",
       "worker-src 'self' blob:",
       "frame-src 'self' blob:",
-      `connect-src ${connectSources.join(' ')}`,
+      "connect-src 'self' https://generativelanguage.googleapis.com",
     ].join('; '),
   });
 }
@@ -114,12 +112,12 @@ export function isValidBase64(s) {
   return typeof s === 'string' && s.length >= 24 && s.length % 4 === 0 && BASE64_RE.test(s);
 }
 
-export async function readBoundedText(request, maxBytes) {
+export async function readBoundedBytes(request, maxBytes) {
   const cl = request.headers.get('Content-Length');
   if (cl !== null && Number.isFinite(Number(cl)) && Number(cl) > maxBytes) {
     return { ok: false, status: 413, error: 'Payload too large' };
   }
-  if (!request.body) return { ok: true, text: '' };
+  if (!request.body) return { ok: true, bytes: new Uint8Array(0) };
   const reader = request.body.getReader();
   const chunks = [];
   let total = 0;
@@ -140,7 +138,23 @@ export async function readBoundedText(request, maxBytes) {
   const merged = new Uint8Array(total);
   let off = 0;
   for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
-  return { ok: true, text: new TextDecoder().decode(merged) };
+  chunks.length = 0; // Release chunk references immediately to lower peak Worker isolate RAM
+  return { ok: true, bytes: merged };
+}
+
+export async function readBoundedText(request, maxBytes) {
+  const read = await readBoundedBytes(request, maxBytes);
+  if (!read.ok) return read;
+  return { ok: true, text: new TextDecoder().decode(read.bytes) };
+}
+
+function bytesToBase64(u8) {
+  let bin = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < u8.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
 }
 
 export class SuiteVaultCore {
@@ -424,10 +438,18 @@ function getVaultStub(env) {
   return env.SUITE_VAULT.get(id);
 }
 
-export async function handleWorkerFetch(request, env) {
+const NCLEX_PROXY_ROUTES = Object.freeze({
+  '/api/meta': new Set(['GET']),
+  '/api/ai-bank': new Set(['GET', 'PUT']),
+  '/api/ai-flashcards': new Set(['GET', 'PUT']),
+  '/api/progress': new Set(['GET']),
+});
+const MAX_NCLEX_PROXY_PUT_BYTES = Math.round(6.5 * 1024 * 1024);
+
+export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fetch) {
   const url = new URL(request.url);
   const pathname = url.pathname;
-  const secHeaders = buildSecurityHeaders(env);
+  const secHeaders = buildSecurityHeaders();
 
   try {
     // 1. Disallow crawler indexing
@@ -497,6 +519,44 @@ export async function handleWorkerFetch(request, env) {
         }, 200, env);
       }
 
+      // v24.0: Authenticated same-origin proxy to pinned NCLEX_PRO_ORIGIN so unauthenticated CSP connect-src stays zero-leak.
+      if (pathname.startsWith('/api/nclex-proxy/')) {
+        const subPath = pathname.slice('/api/nclex-proxy'.length);
+        const allowedMethods = Object.prototype.hasOwnProperty.call(NCLEX_PROXY_ROUTES, subPath)
+          ? NCLEX_PROXY_ROUTES[subPath]
+          : null;
+        if (!allowedMethods) return jsonResponse({ error: 'Not Found' }, 404, env);
+        if (!allowedMethods.has(request.method)) return jsonResponse({ error: 'Method not allowed' }, 405, env);
+        const nclexOrigin = parseAllowedOrigin(env && env.NCLEX_PRO_ORIGIN);
+        if (!nclexOrigin) return jsonResponse({ error: 'NCLEX Pro origin is not configured on this Worker.' }, 503, env);
+
+        const upstreamHeaders = new Headers({ Accept: 'application/json' });
+        const nclexToken = request.headers.get('X-Nclex-Vault-Token');
+        if (nclexToken) upstreamHeaders.set('X-Vault-Token', nclexToken);
+        let bodyText;
+        if (request.method === 'PUT') {
+          const read = await readBoundedText(request, MAX_NCLEX_PROXY_PUT_BYTES);
+          if (!read.ok) return jsonResponse({ error: read.error }, read.status, env);
+          bodyText = read.text;
+          upstreamHeaders.set('Content-Type', 'application/json');
+        }
+        const upstreamRes = await fetchImpl(`${nclexOrigin}${subPath}`, {
+          method: request.method,
+          headers: upstreamHeaders,
+          body: bodyText,
+          redirect: 'error',
+        });
+        const respText = await upstreamRes.text();
+        return new Response(respText, {
+          status: upstreamRes.status,
+          headers: {
+            'Content-Type': upstreamRes.headers.get('Content-Type') || 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            ...secHeaders,
+          },
+        });
+      }
+
       // List encrypted KBs
       if (pathname === '/api/kbs' && request.method === 'GET') {
         const kbs = await stub.listKbs();
@@ -505,7 +565,12 @@ export async function handleWorkerFetch(request, env) {
 
       // Single KB CRUD: /api/kb/:kbId
       if (pathname.startsWith('/api/kb/')) {
-        const kbId = decodeURIComponent(pathname.slice('/api/kb/'.length));
+        let kbId;
+        try {
+          kbId = decodeURIComponent(pathname.slice('/api/kb/'.length));
+        } catch {
+          return jsonResponse({ error: 'Invalid kbId encoding.' }, 400, env);
+        }
         if (!KB_ID_RE.test(kbId)) {
           return jsonResponse({ error: 'Invalid kbId format.' }, 400, env);
         }
@@ -516,12 +581,32 @@ export async function handleWorkerFetch(request, env) {
           return jsonResponse({ ok: true, kbId, rev: item.rev, updatedAt: item.updatedAt, labelEnc: item.labelEnc, payload: item.payload }, 200, env);
         }
         if (request.method === 'PUT') {
-          const read = await readBoundedText(request, MAX_KB_PAYLOAD_BYTES + 64 * 1024);
-          if (!read.ok) return jsonResponse({ error: read.error }, read.status, env);
-          let body;
-          try { body = JSON.parse(read.text); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, env); }
-          const payload = body && body.payload;
-          const labelEnc = body && typeof body.labelEnc === 'string' ? body.labelEnc : null;
+          const ct = String(request.headers.get('Content-Type') || '').toLowerCase();
+          let payload, labelEnc, expectedRev, forceReset, encVer;
+          if (ct.startsWith('application/octet-stream')) {
+            // Dual wire-protocol support: raw binary ciphertext cuts upload size ~33% and avoids JSON.parse RAM spikes.
+            const maxRaw = Math.floor((MAX_KB_PAYLOAD_BYTES * 3) / 4);
+            const read = await readBoundedBytes(request, maxRaw);
+            if (!read.ok) return jsonResponse({ error: read.error }, read.status, env);
+            if (read.bytes.byteLength < 29) return jsonResponse({ error: 'Invalid encrypted KB payload.' }, 400, env);
+            payload = bytesToBase64(read.bytes);
+            const rawLabel = request.headers.get('X-Label-Enc');
+            labelEnc = typeof rawLabel === 'string' && rawLabel ? rawLabel : null;
+            const rawRev = request.headers.get('X-Expected-Rev');
+            expectedRev = rawRev !== null && rawRev !== '' && Number.isInteger(Number(rawRev)) ? Number(rawRev) : null;
+            forceReset = request.headers.get('X-Force-Reset') === 'true';
+            encVer = Number(request.headers.get('X-Enc-Ver')) || 2;
+          } else {
+            const read = await readBoundedText(request, MAX_KB_PAYLOAD_BYTES + 64 * 1024);
+            if (!read.ok) return jsonResponse({ error: read.error }, read.status, env);
+            let body;
+            try { body = JSON.parse(read.text); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, env); }
+            payload = body && body.payload;
+            labelEnc = body && typeof body.labelEnc === 'string' ? body.labelEnc : null;
+            expectedRev = body.expectedRev;
+            forceReset = Boolean(body.forceReset);
+            encVer = Number(body.encVer) || 2;
+          }
           if (!isValidBase64(payload) || payload.length > MAX_KB_PAYLOAD_BYTES) {
             return jsonResponse({ error: 'Invalid or oversized encrypted KB payload.' }, 400, env);
           }
@@ -533,9 +618,9 @@ export async function handleWorkerFetch(request, env) {
             kbId,
             payload,
             labelEnc,
-            expectedRev: body.expectedRev,
-            forceReset: Boolean(body.forceReset),
-            meta: { encVer: Number(body.encVer) || 2 },
+            expectedRev,
+            forceReset,
+            meta: { encVer },
           });
           if (res.conflict) return jsonResponse({ error: 'Conflict', conflict: true, current: res.current }, 409, env);
           if (res.error) return jsonResponse({ error: res.error }, res.status || 400, env);

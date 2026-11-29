@@ -55,8 +55,8 @@ async function runTests({ source, test = (name, value) => assert.ok(value, name)
   t('NEIA baseline is Neon high since v21.10', neia.parseArgs([]).model === 'gemini-4-neon' && neia.parseArgs([]).level === 'high' && neia.parseArgs([]).width === 3);
   t('Measurement refuses minimal and Argon xhigh while Hydrogen and Neon accept xhigh', throws(() => neia.parseArgs(['--level', 'minimal']), /--level must be low, medium, high, or xhigh/) && throws(() => parseD(['--level', 'minimal']), /--level must be low, medium, high, or xhigh/) && throws(() => neia.parseArgs(['--model', 'gemini-4-argon', '--level', 'xhigh']), /Argon does not accept/) && neia.parseArgs(['--level', 'xhigh']).level === 'xhigh' && neia.parseArgs(['--model', 'gemini-4-hydrogen', '--level', 'xhigh']).level === 'xhigh');
   const plan = checks.measurementPlan(parseD(['--runs', '3']), 2, { model: 'gemini-test', level: 'low', profile: 'synthetic' });
-  t('Plan separates logical operations and retry ceiling', plan.logicalOperations === 6 && plan.maximumAttempts === 24 && plan.maxAttemptsPerOperation === 4 && plan.maxOutputTokens === 65536);
-  t('Plan uses the same per-model output ceiling as the suite', checks.measurementPlan(parseD([]), 1, { model: 'gemini-4-neon', level: 'high', profile: 'synthetic' }).maxOutputTokens === 65536 && checks.measurementOutputCap('gemini-4-neon') === 65536 && checks.measurementOutputCap('gemini-4-argon') === 65536 && checks.measurementOutputCap('gemini-4-hydrogen') === 65536); // v18.2 + v21.10: Neon, Argon, Hydrogen are 65,536
+  t('Plan separates logical operations and retry ceiling', plan.logicalOperations === 6 && plan.maximumAttempts === 24 && plan.maxAttemptsPerOperation === 4 && plan.maxOutputTokens === 131072);
+  t('Plan uses the same per-model output ceiling as the suite', checks.measurementPlan(parseD([]), 1, { model: 'gemini-4-neon', level: 'high', profile: 'synthetic' }).maxOutputTokens === 131072 && checks.measurementOutputCap('gemini-4-neon') === 131072 && checks.measurementOutputCap('gemini-4-argon') === 131072 && checks.measurementOutputCap('gemini-4-hydrogen') === 131072); // v24.0: 131,072 long-decode ceiling
   t('Plan rejects zero selected inputs', throws(() => checks.measurementPlan(parseD([]), 0, {}), /No measurement inputs/));
 
   const transcript = { face: 'front', category: 'Synthetic', cardNumber: '1', overallLegibility: 'clean',
@@ -133,7 +133,7 @@ async function runTests({ source, test = (name, value) => assert.ok(value, name)
   t('Davis records unchanged original and actual payload metadata', observation.originalPayload.sha256 === checks.sha256(bytes) &&
     observation.originalPayload.bytes === bytes.length && observation.actualPayload.resized === false &&
     observation.actualPayload.mimeType === 'image/jpeg');
-  t('Davis keeps measured request settings', sent[0].body.generationConfig.maxOutputTokens === 65536 &&
+  t('Davis keeps measured request settings', sent[0].body.generationConfig.maxOutputTokens === 131072 &&
     sent[0].body.generationConfig.thinkingConfig.thinkingLevel === 'low' &&
     sent[0].body.generationConfig.responseJsonSchema?.type === 'object' &&
     sent[0].body.safetySettings.every(s => s.threshold === 'BLOCK_NONE') &&
