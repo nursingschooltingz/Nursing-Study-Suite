@@ -1,10 +1,10 @@
-const CACHE = 'suite-pwa-5bee95c6';
+const CACHE = 'suite-pwa-f48a6d37';
 // Eager shell precache excludes the ~1 MB PDF.js worker (cached lazily on first PDF upload via LAZY_ASSET_SET).
 const SHELL_ASSETS = [
   '/index.html',
   '/assets/styles.c2b2850e.css',
   '/assets/vendor.25d909b5.js',
-  '/assets/app.1a845a01.js',
+  '/assets/app.603a0cf0.js',
   '/manifest.webmanifest',
   '/icons/icon.svg',
   '/icons/icon-180.png',

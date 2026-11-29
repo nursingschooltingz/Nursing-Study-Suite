@@ -1,6 +1,6 @@
 {
   "name": "nursing-study-suite",
-  "version": "24.0.0",
+  "version": "25.0.0",
   "private": true,
   "description": "P-LATE Nursing Study Suite — modular source with esbuild dual output (hosted encrypted Cloudflare PWA + standalone offline HTML)",
   "scripts": {

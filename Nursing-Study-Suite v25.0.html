@@ -7,6 +7,14 @@
 <meta name="referrer" content="no-referrer" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; script-src 'unsafe-inline' blob:; img-src 'none'; media-src 'none'; worker-src blob:; frame-src 'self' blob:; connect-src 'self' blob: data: https://generativelanguage.googleapis.com https://*.workers.dev http://localhost:* http://127.0.0.1:* http://[::1]:*; style-src 'unsafe-inline'; font-src 'none'">
 <title>P-LATE Study Suite</title>
+<!-- v25.0 (2026-11-28): Production Hardening, Full JSON Exports, Gemini 4 128K Long-Decode, Core/UI Extraction & Zero-Babel Verifier —
+     raises Gemini 4 output ceilings to 131,072 tokens (FinishReason.CONTINUATION + store:false), clamps xhigh -> high on Carbon/Argon,
+     adds raw + NCLEX Pro .json exports across all study tools plus docs/ANTIGRAVITY-NCLEX-REVIEW-PROMPT.md, replaces sequential 500 ms
+     sleeps with bounded 2-lane itemRunPool(2) concurrency, extracts 21 React UI components from src/core/09-nclex-pro-sync.js into
+     src/ui/01b-nclex-pro-ui.jsx, upgrades marked to pinned 18.3.0 with clinical Markdown regression tests, replaces scratch
+     @babel/standalone verification with local pinned esbuild + acorn AST free-identifier checks, adds /api/nclex-proxy/* upstream pinning,
+     offline-resilient IDB session resume, encrypted set_passphrase.mjs rollback snapshots, modern pdfjs-dist + lazy-cached SW + deterministic
+     PNG icons, and DOM-safe bootFail. All 13 frozen prompt constants in prompt-baseline.json unchanged. -->
 <!-- v24.0 (2026-11-28): Path 2 Modular ESBuild Dual Output + Option C Encrypted Cloudflare PWA Sync + Production Hardening —
      splits the monolithic HTML into modular domain/UI sources under src/ built deterministically via esbuild into BOTH
      (a) a strict-CSP minified Cloudflare Workers PWA (cloudflare-app/) with separate Vault v2 PBKDF2-600k/AES-256-GCM
@@ -8746,7 +8754,7 @@ async function ankiSha256(text){
   try{const bytes=new TextEncoder().encode(String(text));const digest=await globalThis.crypto.subtle.digest('SHA-256',bytes);return Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');}catch{return null;}
 }
 // v16.3: one runtime release value keeps the visible footer and private evidence aligned.
-function suiteVersion(){return '24.0';}
+function suiteVersion(){return '25.0';}
 function ankiSourceAuditLabel(run,current=true){
   if(!run)return 'No source check prepared';
   const labels={prepared:'Prepared — no AI check yet',running:'Checking source',complete:'Completed — review findings and target records',partial:'Partial — review unresolved records and retry',failed:'Failed — check incomplete',cancelled:'Cancelled — check incomplete',interrupted:'Interrupted — check incomplete'};

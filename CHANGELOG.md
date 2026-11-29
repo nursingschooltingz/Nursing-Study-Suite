@@ -9,6 +9,28 @@ Releases use the unified verifier for Babel parsing, regression assertions, prom
 
 ---
 
+## [25.0] — 2026-11-28
+
+**Production Hardening, Full Raw + NCLEX Pro JSON Exports, Gemini 4 128K Long-Decode, Core/UI Split & Zero-Babel Local Verifier.** Completes the full production-readiness remediation pass across the standalone offline suite and Option C encrypted Cloudflare Workers PWA (`Nursing-Study-Suite v25.0.html` + `cloudflare-app/`). All 13 byte-frozen prompt constants in `prompt-baseline.json` are unchanged.
+
+### Added & Upgraded
+
+- **Gemini 4 128K long-decode ceiling (`131,072` tokens).** Raised `GEMINI_OUTPUT_CAP`, `NEON_OUTPUT_CAP`, and `ARGON_OUTPUT_CAP` from `65,536` to `131,072` so long-decode requests can use multi-hop `FinishReason.CONTINUATION` + `continuationToken` while retaining `generateContent` and `store: false`. Added `xhigh -> high` clamping for Carbon and Argon across both model slots.
+- **Full `.json` export parity & clinical review prompt.** Added structured raw `.json` and NCLEX Pro `.json` exports across Anki, NCLEX Extractor (including prose MCQ leading-label parsing and Ordering `parsed.steps`), NCLEX Generator, and Case Studies (single + packet), plus the reusable clinical review prompt in `docs/ANTIGRAVITY-NCLEX-REVIEW-PROMPT.md`.
+- **Upgraded `marked` to exact `18.3.0` & pinned all devDependencies.** Verified clinical GFM lab tables, nested lists, blockquotes, `<div class="pagebreak"></div>`, `<details>`, and external links against `marked@18.3.0` + `DOMPurify@3.5.0`.
+
+### Security, Performance & Architecture
+
+- **Hosted PWA & Worker hardening (`cloudflare-app/`).** Added authenticated `/api/nclex-proxy/*` server-side upstream pinning, offline-resilient `tryResumeSession` (evicting IDB only on HTTP `401`), encrypted PBKDF2+AES-GCM+AAD rollback snapshots in `set_passphrase.mjs`, malformed `/api/kb/:id` HTTP `400` handling, binary `application/octet-stream` KB `PUT` roundtrips, destructive cloud KB delete confirmation, decoupled hydration/lock sequencing, lazy-cached `pdf.worker` Service Worker with prior hashed cache retention, and deterministic PNG PWA/Apple touch icons (`icon-180.png`, `icon-192.png`).
+- **Bounded 2-lane runner concurrency & split-pairing fix.** Replaced hardcoded 500 ms sequential sleeps in NCLEX inline/split and Gizmo AI runners with bounded 2-lane `itemRunPool(2)` preserving deterministic chunk ordering, and fixed unnumbered (`number: 0`) split-mode AI pairing collisions.
+- **Core/UI extraction & zero-Babel local verifier.** Extracted all 21 `React.createElement` UI components/hooks from `src/core/09-nclex-pro-sync.js` into `src/ui/01b-nclex-pro-ui.jsx` (`09-nclex-pro-sync.js` now has zero `React.createElement` calls), replaced scratch `@babel/standalone` verification in `verify-repo.js` with local pinned `esbuild` + `acorn@8.19.0` lexical AST free-identifier checks, hardened `bootFail` to DOM `textContent` only, and added `--out` path guards against overwriting `src/`/`scripts/`/`cloudflare-app/`.
+
+### Verification
+
+- **4,277 passed · 0 failed** in `node verify-repo.js` (13 frozen prompts unchanged, deterministic `scripts/build.mjs --check` dual-output parity, `acorn` + `esbuild` AST check with 0 undeclared references, V8 compile + `bootSmoke` across `App` and all 9 tools) + **8/8** Suite Worker tests + **4/4** Cross-Repo Wire E2E tests.
+
+---
+
 ## [24.0] — 2026-11-28
 
 **Path 2 Modular ESBuild Dual Output + Option C Dedicated Encrypted Cloudflare PWA + P0–P2 Production Hardening.** Splits the application source into clean domain and UI modules under `src/` built deterministically via `esbuild` (`scripts/build.mjs`) into BOTH (a) a strict-CSP minified Cloudflare Workers PWA (`cloudflare-app/`) with separate Vault v2 PBKDF2-600k/AES-256-GCM cloud sync across devices and (b) a self-contained standalone offline HTML backup (`Nursing-Study-Suite v24.0.html`) with zero `@babel/standalone`, zero external runtime CDNs, and self-hosted `react@18.3.1`, `react-dom@18.3.1`, `marked@15.0.12`, `dompurify@3.5.0`, and `pdfjs-dist@4.10.38` (>= `4.2.67`, closing CVE-2024-4367 at the library level). All 13 byte-frozen prompt constants in `prompt-baseline.json` are unchanged.

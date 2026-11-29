@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Deterministic esbuild dual-output builder for P-LATE Nursing Study Suite (Path 2 + Option C):
-//   Output A: Nursing-Study-Suite v24.0.html — self-contained offline HTML (zero @babel/standalone, zero external CDNs)
+//   Output A: Nursing-Study-Suite v25.0.html — self-contained offline HTML (zero @babel/standalone, zero external CDNs)
 //   Output B: cloudflare-app/public/         — strict-CSP minified PWA with content-hashed /assets/* & encrypted Vault sync
 
 import crypto from 'node:crypto';
@@ -17,7 +17,7 @@ const PWA_PUBLIC = path.join(REPO_ROOT, 'cloudflare-app', 'public');
 const PWA_ASSETS = path.join(PWA_PUBLIC, 'assets');
 const PWA_ICONS = path.join(PWA_PUBLIC, 'icons');
 
-export const SUITE_VERSION = '24.0';
+export const SUITE_VERSION = '25.0';
 export const STANDALONE_HTML_NAME = `Nursing-Study-Suite v${SUITE_VERSION}.html`;
 
 export const CORE_MODULES = [
