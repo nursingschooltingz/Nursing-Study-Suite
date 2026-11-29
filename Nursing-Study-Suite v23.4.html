@@ -13,7 +13,7 @@
      attributes only and font-src is 'none' so the suite uses native system fonts with zero external font origins.
      v22.6: replaced hardcoded personal workers.dev origin with https://*.workers.dev + localhost in connect-src so each user configures their own Vault URL in Study Settings (enforced by nclexProFetch exact-origin checks).
      The print preview (about:blank window or srcdoc frame) inherits this policy and uses only its own inline style block and system fonts. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; script-src 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net blob:; img-src 'none'; media-src 'none'; worker-src blob:; frame-src 'self' blob:; connect-src 'self' blob: data: https://generativelanguage.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://*.workers.dev http://localhost:* http://127.0.0.1:*; style-src 'unsafe-inline'; font-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; script-src 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net blob:; img-src 'none'; media-src 'none'; worker-src blob:; frame-src 'self' blob:; connect-src 'self' blob: data: https://generativelanguage.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://*.workers.dev http://localhost:* http://127.0.0.1:* http://[::1]:*; style-src 'unsafe-inline'; font-src 'none'">
 <title>P-LATE Study Suite</title>
 <!-- v23.4 (2026-11-28): NCLEX Pro Vault v2 E2E Crypto Sync Upgrade (nclexProVaultSession, nclexProSyncToCloud,
      nclexProSyncFlashcardsToCloud, nclexProPullWeakTagPrescription) — validates /api/meta (kdfVersion=2,
@@ -355,6 +355,8 @@ function _hasDomPurify(){
 function _renderSanitizerHaltBanner(){
   window.__latteBootFailed=true;
   if(typeof document==='undefined'||document.getElementById('latte-sanitizer-halt'))return;
+  // v24.0: hide the initial loading spinner before displaying the sanitizer halt banner.
+  const bs=document.getElementById('boot-status');if(bs)bs.style.display='none';
   const box=document.createElement('div');box.id='latte-sanitizer-halt';
   box.setAttribute('style','font-family:system-ui,sans-serif;max-width:560px;margin:80px auto;padding:26px 30px;background:#fff8e5;color:#694d0a;border:1px solid #d5b667;border-radius:12px;line-height:1.65');
   const hd=document.createElement('div');hd.setAttribute('style','font-size:17px;font-weight:700;margin-bottom:10px');
@@ -1587,8 +1589,9 @@ function geminiRetryDelayMs(err,headers,attempt){
   return Math.max(Number.isFinite(headerMs)?headerMs:0,Number.isFinite(infoMs)?infoMs:0,exp);
 }
 // v15.17: an SSE line is not an event, and EOF alone never proves the artifact completed.
+// v24.0: track scan offset so long single-frame SSE payloads parse in O(N) instead of O(N^2) rescanning from index 0.
 function geminiSSEParser(onEvent){
-  let buffer='',data=[],hasData=false;
+  let buffer='',scanFrom=0,data=[],hasData=false;
   const line=s=>{
     if(s===''){if(hasData){const payload=data.join('\n');if(payload.trim())onEvent(payload);}data=[];hasData=false;return;}
     if(s[0]===':')return;
@@ -1596,14 +1599,21 @@ function geminiSSEParser(onEvent){
     if(field==='data'){data.push(value);hasData=true;}
   };
   const feed=(text,final=false)=>{
-    buffer+=text;
-    while(true){
-      const at=buffer.search(/[\r\n]/);if(at<0)break;
-      if(buffer[at]==='\r'&&at===buffer.length-1&&!final)break;
-      const width=buffer[at]==='\r'&&buffer[at+1]==='\n'?2:1;
-      line(buffer.slice(0,at));buffer=buffer.slice(at+width);
+    if(text)buffer+=text;
+    let start=0;
+    while(scanFrom<buffer.length){
+      const ch=buffer.charCodeAt(scanFrom);
+      if(ch===10||ch===13){
+        if(ch===13&&scanFrom===buffer.length-1&&!final)break;
+        const width=ch===13&&buffer.charCodeAt(scanFrom+1)===10?2:1;
+        line(buffer.slice(start,scanFrom));
+        start=scanFrom+width;scanFrom=start;
+        continue;
+      }
+      scanFrom++;
     }
-    if(final&&buffer.length){line(buffer);buffer='';}
+    if(start>0){buffer=buffer.slice(start);scanFrom-=start;}
+    if(final&&buffer.length){line(buffer);buffer='';scanFrom=0;}
     if(final&&hasData)throw Object.assign(new Error('Incomplete SSE event at end of response.'),{incomplete:true});
   };
   return {feed};
@@ -1619,12 +1629,13 @@ function geminiSSEParser(onEvent){
 const GEMINI_OUTPUT_CAP=65536,NEON_OUTPUT_CAP=65536,ARGON_OUTPUT_CAP=65536;
 function geminiIsNeon(model){return /neon/i.test(String(model||''));}
 function geminiIsArgon(model){return /argon/i.test(String(model||''));}
+function geminiIsCarbon(model){return /carbon/i.test(String(model||''));}
 function geminiIsHydrogen(model){return /hydrogen/i.test(String(model||''));}
 function geminiOutputCap(model){return geminiIsNeon(model)?NEON_OUTPUT_CAP:geminiIsArgon(model)?ARGON_OUTPUT_CAP:GEMINI_OUTPUT_CAP;}
 // v17.13: Argon answers a thinkingBudget or a MINIMAL level with HTTP 400, and with no level it falls back to medium.
 // v20.2: Gemini 4 Hydrogen supports low/medium/high/xhigh and defaults to high when thinkingLevel is omitted.
 // v21.10: Gemini 4 Neon (gemini-4-neon) also supports low/medium/high/xhigh and defaults to high when thinkingLevel is omitted;
-// require an explicit level on Hydrogen, Neon, and Argon, allow xhigh on Hydrogen and Neon, refuse xhigh on Argon, and clamp xhigh -> high on unknown custom models.
+// require an explicit level on Hydrogen, Neon, Argon, and Carbon, allow xhigh on Hydrogen and Neon, refuse xhigh on Argon/Carbon, and clamp xhigh -> high on unknown custom models.
 function geminiGenerationConfig(model,gc){
   const out=Object.assign({},gc),cap=geminiOutputCap(model),tc=out.thinkingConfig;
   const refuse=msg=>Object.assign(new Error(msg),{status:400,isFatal:true,retryable:false});
@@ -1634,32 +1645,59 @@ function geminiGenerationConfig(model,gc){
     if('thinkingBudget' in tc)throw refuse('thinkingBudget is never sent; set a thinking level of low, medium, high or xhigh instead.');
     if(!THINKING_LEVELS.includes(tc.thinkingLevel))throw refuse('Thinking level must be low, medium, high or xhigh (got '+String(tc.thinkingLevel)+').');
     if(geminiIsArgon(model)&&tc.thinkingLevel==='xhigh')throw refuse('Argon does not support thinking level xhigh; choose low, medium or high.');
-    // v21.10: Gemini 4 Hydrogen and Gemini 4 Neon accept xhigh natively; clamp xhigh to high on unknown custom models while preserving Argon's explicit refusal.
+    if(geminiIsCarbon(model)&&tc.thinkingLevel==='xhigh')throw refuse('Carbon does not support thinking level xhigh; choose low, medium or high.');
+    // v21.10: Gemini 4 Hydrogen and Gemini 4 Neon accept xhigh natively; clamp xhigh to high on unknown custom models while preserving Argon/Carbon's explicit refusal.
     out.thinkingConfig=!(geminiIsHydrogen(model)||geminiIsNeon(model))&&tc.thinkingLevel==='xhigh'?{...tc,thinkingLevel:'high'}:{...tc};
   }else if(geminiIsNeon(model))throw refuse('Neon requests must name a thinking level; without one Neon falls back to high.');
   else if(geminiIsArgon(model))throw refuse('Argon requests must name a thinking level; without one Argon falls back to medium.');
+  else if(geminiIsCarbon(model))throw refuse('Carbon requests must name a thinking level; without one Carbon falls back to medium.');
   else if(geminiIsHydrogen(model))throw refuse('Hydrogen requests must name a thinking level; without one Hydrogen falls back to high.');
   return out;
 }
 // v20.2: scrub echoed API keys and AIza... tokens from provider error messages and diagnostics metadata before UI or file export.
 // v21.6: match >=8-char custom keys and URI-encoded keys so app and CLI secret scrubbing share one threshold.
+// v24.0: also scrub active sessionStorage Gemini API key and NCLEX Pro passphrase so error boundaries and logs never leak secrets even when apiKey is omitted.
 function redactApiSecrets(msg,apiKey){
   let out=String(msg??'');
-  const key=typeof apiKey==='string'?apiKey.trim():'';
-  if(key.length>=8){
-    out=out.split(key).join('[REDACTED]');
-    const enc=encodeURIComponent(key);
-    if(enc!==key)out=out.split(enc).join('[REDACTED]');
-  }
+  const scrub=secret=>{
+    const s=typeof secret==='string'?secret.trim():'';
+    if(s.length>=8){
+      out=out.split(s).join('[REDACTED]');
+      const enc=encodeURIComponent(s);
+      if(enc!==s)out=out.split(enc).join('[REDACTED]');
+    }
+  };
+  scrub(apiKey);
+  try{
+    if(typeof sessionStorage!=='undefined'&&sessionStorage&&typeof sessionStorage.getItem==='function'){
+      scrub(sessionStorage.getItem('suite_key'));
+      const pass=sessionStorage.getItem('suite_nclex_pass');
+      if(typeof pass==='string'&&pass.trim().length>=4){
+        const p=pass.trim();
+        out=out.split(p).join('[REDACTED]');
+        const ep=encodeURIComponent(p);
+        if(ep!==p)out=out.split(ep).join('[REDACTED]');
+      }
+    }
+  }catch{}
   return out.replace(/AIza[0-9A-Za-z_-]{20,}/g,'[REDACTED_GEMINI_KEY]');
+}
+function _geminiStoreScopeKey(apiKey,model){
+  // Non-reversible FNV-1a fingerprint so switching from a free-tier key to a paid key re-enables store:false without keeping raw apiKey in module state.
+  let h1=0x811c9dc5,h2=0x01000193;
+  const s=String(apiKey||'')+'|'+String(model||'');
+  for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,16777619)>>>0;h2=Math.imul(h2^(c+i),2246822519)>>>0;}
+  return h1.toString(16)+':'+h2.toString(16);
 }
 async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta,timeoutMs=900000,stream=false}={}){
   // v21.10 (Phase 4): trim pasted leading/trailing whitespace from apiKey so x-goog-api-key never fails header validation or returns cryptic HTTP 400s.
   apiKey=typeof apiKey==='string'?apiKey.trim():String(apiKey||'').trim();
   body=Object.assign({},body,{safetySettings:SAFETY_SETTINGS}); // v15.14: never mutate the caller's body
-  // v21.6: opt out of 55-day server-side prompt logging by default on paid projects (store:false on GenerateContentRequest);
-  // if an older/free-tier endpoint returns HTTP 400 rejecting "store", retry once without it and remember for the session.
-  if(body.store===undefined&&!geminiRequest._storeUnsupported)body.store=false;
+  // v21.6 + v24.0: opt out of 55-day server-side prompt logging by default on paid projects (store:false);
+  // track unsupported endpoints per (apiKey fingerprint, model) so switching keys re-enables store:false cleanly.
+  const storeUnsupportedMap=geminiRequest._storeUnsupportedKeys||(geminiRequest._storeUnsupportedKeys=new Set());
+  const storeScopeKey=_geminiStoreScopeKey(apiKey,model);
+  if(body.store===undefined&&!geminiRequest._storeUnsupported&&!storeUnsupportedMap.has(storeScopeKey))body.store=false;
   body.generationConfig=geminiGenerationConfig(model,body.generationConfig||{});
   const cap=body.generationConfig.maxOutputTokens,jsonMode=body.generationConfig.responseMimeType==='application/json';
   const hasOnUpdate=typeof onUpdate==='function',streaming=hasOnUpdate||Boolean(stream);
@@ -1671,6 +1709,8 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
   // v22.6: separate per-call storeFallbackUsed from per-attempt retryingStoreFallback so a later dropped stream (finish===null) never bypasses Incomplete-response handling and returns undefined.
   let bestPartial='',storeFallbackUsed=false;
   const MAX_CONTINUATION_HOPS=3;
+  // v24.0: preserve completed continuation hops across transient retries instead of discarding finished hop tokens back to hop 0.
+  let committedText='',committedUsage=null,committedContHops=0,committedBody=body;
   const mergeUsage=(prev,next)=>{
     if(!next)return prev;
     if(!prev)return {...next};
@@ -1686,14 +1726,14 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
   for(let attempt=0;attempt<=retries;attempt++){
     if(signal?.aborted)throw new DOMException('Aborted','AbortError');
     const wd=new AbortController();let timedOut=false,timer=null,reader=null,readerDone=false,activeWaitMs=timeoutMs;
-    let text='',lastEmitted='',finish=null,blocked=null,usage=null,failure=null,retryDelay=null,result,contHops=0,activeBody=body,retryingStoreFallback=false;
+    let text=committedText,lastEmitted='',finish=null,blocked=null,usage=committedUsage,failure=null,retryDelay=null,result,contHops=committedContHops,activeBody=committedBody,retryingStoreFallback=false;
     const arm=(ms=timeoutMs)=>{activeWaitMs=ms;clearTimeout(timer);timer=setTimeout(()=>{timedOut=true;wd.abort();},ms);};
     const onOuterAbort=()=>wd.abort();
     if(signal)signal.addEventListener('abort',onOuterAbort,{once:true});
     arm(timeoutMs);
     try{
-      // Each retry owns a new preview; diagnostic metadata retains the prior attempt's partial text.
-      if(hasOnUpdate&&attempt){onUpdate('');lastEmitted='';}
+      // Each retry owns a fresh preview for the retried hop (clearing to committedText when resuming a continuation hop).
+      if(hasOnUpdate&&attempt){onUpdate(committedText);lastEmitted=committedText;}
       // v21.10 (Phase 5 M6): transparently follow Gemini FinishReason.CONTINUATION + continuationToken hops (up to MAX_CONTINUATION_HOPS), omitting cumulative maxOutputTokens on continuation hops per API spec.
       while(true){
         let hopFinish=null,hopContToken=null,hopUsage=null;
@@ -1702,7 +1742,8 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
         if(!resp.ok){
           const err=await resp.json().catch(()=>({})),rawMsg=String(err.error?.message||'API error '+resp.status);
           if(resp.status===400&&activeBody.store===false&&!storeFallbackUsed&&/\bstore\b/i.test(rawMsg)){
-            geminiRequest._storeUnsupported=true;storeFallbackUsed=true;retryingStoreFallback=true;delete body.store;
+            if(storeUnsupportedMap.size>=32)storeUnsupportedMap.clear();
+            storeUnsupportedMap.add(storeScopeKey);storeFallbackUsed=true;retryingStoreFallback=true;delete body.store;delete committedBody.store;delete activeBody.store;
             clearTimeout(timer);if(signal)signal.removeEventListener('abort',onOuterAbort);
             attempt--;failure=null;result=undefined;break;
           }
@@ -1734,8 +1775,10 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
           if(typeof c?.continuationToken==='string'&&c.continuationToken)hopContToken=c.continuationToken;
           if(c?.content?.parts){if(!Array.isArray(c.content.parts))throw Object.assign(new Error('Malformed response content parts.'),{incomplete:true});for(const p of c.content.parts)if(p&&p.text&&!p.thought)text+=String(p.text);}
         };
-        // v21.6: route plain application/json responses (e.g. Response mocks or proxies) to resp.json() even when body.getReader exists,
-        // and tighten inter-frame SSE idle timeout to 180s once streaming begins so hung connections fail in 3 min instead of 15 min.
+        // v21.6 + v24.0: route plain application/json responses to resp.json() even when body.getReader exists.
+        // Keep the full timeoutMs (900s) armed while waiting for the FIRST SSE chunk (Gemini 4 Neon/Hydrogen high/xhigh
+        // emits HTTP 200 SSE headers immediately, then thinks silently until the first frame); tighten to streamIdleMs
+        // (180s) only after frames begin arriving.
         const isJsonCt=typeof resp.json==='function'&&/\bapplication\/json\b/i.test(String(resp.headers?.get?.('content-type')||''));
         if(streaming&&!isJsonCt&&(hasOnUpdate||resp.body?.getReader)){
           if(!resp.body?.getReader)throw Object.assign(new Error('Streaming response has no readable body.'),{incomplete:true});
@@ -1745,7 +1788,6 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
             let d;try{d=JSON.parse(payload);}catch(e){throw Object.assign(new Error('Malformed nonempty SSE data payload.'),{incomplete:true});}
             accept(d);
           });
-          arm(streamIdleMs);
           while(true){
             if(wd.signal.aborted)throw new DOMException('Aborted','AbortError');
             const {done,value}=await reader.read();if(done){readerDone=true;break;}
@@ -1762,6 +1804,7 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
           contHops++;
           const nextGc={...(activeBody.generationConfig||{})};delete nextGc.maxOutputTokens;
           activeBody={...activeBody,generationConfig:nextGc,continuationToken:hopContToken};
+          committedText=text;committedUsage=usage;committedContHops=contHops;committedBody=activeBody;
           continue;
         }
         break;
@@ -3846,7 +3889,8 @@ function mergeLatteParts(parts,course='',exam='',numberedPoints=null,conceptOpts
           kbCoercePlateFields(pProbe,{sourceRole:partRole,capBridgeTier:false});
           if(!pProbe.clinicalLayer&&f.clinicalLayer==='bridge')delete f.clinicalLayer;
           const incTier=[1,2,3].includes(Number(rawMig.tier))?Number(rawMig.tier):(rawMig.safetyCritical===true?1:null);
-          if(incTier!==null&&(f.clinicalLayer!=='bridge'||incTier>=2))f.tier=Math.min(Number(f.tier)||2,incTier);
+          // v24.0: protect safetyCritical Bridge facts at Tier 1 on duplicate merge, matching kbCoercePlateFields.
+          if(incTier!==null&&(f.clinicalLayer!=='bridge'||f.safetyCritical===true||incTier>=2))f.tier=Math.min(Number(f.tier)||2,incTier);
           const incQuote=String(rawMig.sourceQuote||'').trim();
           if(!f.sourceQuote&&incQuote)f.sourceQuote=incQuote;
           const provProbe={sourceKind:rawMig.sourceKind,sourceLabel:rawMig.sourceLabel,printedPage:rawMig.printedPage};
@@ -4450,8 +4494,8 @@ function kbCreateSaveQueue({write,remove,writeFallback,captureFallbacks,clearFal
   return {
     setHead(record,fallbacks){head=record;acceptedFallbacks=fallbacks;},
     save(kb){
-      // v17.3: one serialization feeds both the snapshot copy and the digest witness.
-      const n=++sequence,text=JSON.stringify(kb||null),copy=kb?JSON.parse(text):null;
+      // v17.3 + v24.0: use native structuredClone (when available) instead of main-thread JSON.parse(JSON.stringify(kb)) on multi-MB KBs.
+      const n=++sequence,text=JSON.stringify(kb||null),copy=kb?(typeof structuredClone==='function'?structuredClone(kb):JSON.parse(text)):null;
       const job=async()=>{
         if(blocked)throw new Error('Saving paused after a storage conflict. Export and reload to reconcile.');
         const record={kb:copy,meta:{writer,sequence:n,parent:kbStoredKey(head),deleted:!copy,digest:kbDigest(text)}};
@@ -4570,8 +4614,16 @@ function kbInferEntityConcept(e,facts,realConditions,_condCache=null){
   return '';
 }
 function kbFactView(kb,{boxTableFirst=false}={}){
-  // v21.10 (Phase 2): shallow-clone condition wrappers before attaching non-enumerable _kbGroups so caller kb.conditions[i] objects are never mutated or cross-contaminated across views.
-  const src=kb&&typeof kb==='object'&&!Array.isArray(kb)?kb:{},realConds=Array.isArray(src.conditions)?src.conditions:[],groups=realConds.map(c=>c&&typeof c==='object'&&!Array.isArray(c)?{...c}:c);
+  // v21.10 (Phase 2) + v24.0: WeakMap-memoize per immutable kb object with an O(1) shallow witness so render hot paths avoid rebuilding views on every tick.
+  const src=kb&&typeof kb==='object'&&!Array.isArray(kb)?kb:{},realConds=Array.isArray(src.conditions)?src.conditions:[];
+  const _cache=kbFactView._cache||(kbFactView._cache=new WeakMap());
+  const _f0=realConds[0],_fN=realConds[realConds.length-1];
+  const _wSig=realConds.length+':'+(Array.isArray(_f0&&_f0.facts)?_f0.facts.length:0)+':'+(Array.isArray(_fN&&_fN.facts)?_fN.facts.length:0)+':'+(Array.isArray(src.medications)?src.medications.length:0)+':'+(Array.isArray(src.diagnostics)?src.diagnostics.length:0)+':'+(Array.isArray(src.scoringTools)?src.scoringTools.length:0)+':'+(boxTableFirst?1:0);
+  if(kb&&typeof kb==='object'&&!Array.isArray(kb)){
+    const hit=_cache.get(kb);
+    if(hit&&hit.sig===_wSig&&hit.first===_f0&&hit.last===_fN)return hit.view;
+  }
+  const groups=realConds.map(c=>c&&typeof c==='object'&&!Array.isArray(c)?{...c}:c);
   let _entityConceptIdx=undefined;
   for(const [key,kind] of KB_ENTITY_KINDS)(Array.isArray(src[key])?src[key]:[]).forEach((e,i)=>{
     if(!e||typeof e!=='object'||Array.isArray(e)||!Array.isArray(e.facts))return;
@@ -4587,7 +4639,9 @@ function kbFactView(kb,{boxTableFirst=false}={}){
   const outConds=boxTableFirst?groups.map(g=>({...g,facts:order(Array.isArray(g.facts)?g.facts:[])})):groups;
   // v19.2: attach non-enumerable _kbGroups so single-condition Study View renders ({...kb,conditions:[sel]}) can still resolve twin partners and linked med/lab entities without mutating enumerable keys.
   for(const g of outConds)if(g&&typeof g==='object'&&Object.isExtensible(g)){try{Object.defineProperty(g,'_kbGroups',{value:outConds,enumerable:false,configurable:true});}catch(e){}}
-  return {...src,conditions:outConds};
+  const view={...src,conditions:outConds};
+  if(kb&&typeof kb==='object'&&!Array.isArray(kb))_cache.set(kb,{sig:_wSig,first:realConds[0],last:realConds[realConds.length-1],view});
+  return view;
 }
 
 function kbBucketFacts(c,bucket,subtype){
@@ -12038,13 +12092,15 @@ function ngOrderingAnswers(item,key){
   if(/^\d+(?:(?:\s*(?:,|→|->|>|then|[-–—])\s*|\s+)\d+)+$/i.test(a))return a.match(/\d+/g);
   const norm=s=>String(s||'').replace(/\s+/g,' ').trim();
   const rows=String(key.answerBody||'').split('\n').map(s=>s.replace(/^\s*\d+[.)]\s*/,'').trim()).filter(Boolean);
-  // v23.3: an inline arrow-separated answer like "1. Step A -> 2. Step B -> ..." previously failed exact step matching
-  // because only multi-line rows stripped numbering; strip sequential 1..n ordinals only (never non-sequential rank numbers).
-  const rawArrow=a.split(/\s*(?:→|->)\s*/);
+  // v23.3 + v24.0: strip sequential 1..n ordinals on inline arrow answers; avoid splitting on arrows embedded inside a step's own text when multi-line rows match labels.length; compare case-insensitively and strip trailing periods before ':'/dash prefix checks.
+  const arrowInStep=item.steps.some(s=>/→|->/.test(String(s&&s.text||'')));
+  const uniArrow=a.includes('→')?a.split(/\s*→\s*/):[];
+  const rawArrow=(uniArrow.length===labels.length)?uniArrow:a.split(/\s*(?:→|->)\s*/);
   const stripOrd=arr=>{const ms=arr.map(s=>String(s||'').trim().match(/^(?:step[ \t]+)?(?:\((\d{1,2})\)|(\d{1,2})[ \t]*[.):])[ \t]+([\s\S]+)$/i));return ms.every((m,i)=>m&&Number(m[1]||m[2])===i+1)?ms.map(m=>m[3].trim()):arr;};
-  const arrow=rawArrow.length>1?stripOrd(rawArrow):rawArrow,ordered=arrow.length>1?arrow:rows;
+  const arrow=rawArrow.length>1?stripOrd(rawArrow):rawArrow;
+  const ordered=(arrowInStep&&rows.length===labels.length)?rows:(arrow.length===labels.length?arrow:(rows.length===labels.length?rows:(arrow.length>1?arrow:rows)));
   if(ordered.length!==labels.length)return [];
-  return ordered.map(row=>{const text=norm(ngRationaleText(row)),td=text.replace(/\.$/,''),hits=item.steps.filter(s=>{const st=norm(s.text),sd=st.replace(/\.$/,'');return text===st||(td&&td===sd)||text.startsWith(st+' —')||text.startsWith(st+' –')||text.startsWith(st+':');});return hits.length===1?hits[0].label:'?';});
+  return ordered.map(row=>{const text=norm(ngRationaleText(row)).toLowerCase(),td=text.replace(/\.$/,''),hits=item.steps.filter(s=>{const st=norm(s.text).toLowerCase(),sd=st.replace(/\.$/,'');return text===st||(td&&td===sd)||text.startsWith(st+' —')||text.startsWith(st+' –')||text.startsWith(st+':')||(sd&&(text.startsWith(sd+' —')||text.startsWith(sd+' –')||text.startsWith(sd+':')));});return hits.length===1?hits[0].label:'?';});
 }
 function ngWorksheetQuestionIssues(item,key){
   const issues=[],bad=msg=>issues.push({sev:'error',msg:'Q'+item.num+': '+msg}),labels=item.options.map(o=>o.label),answers=ngAnswerLabels(key.answer);
@@ -14032,7 +14088,7 @@ function caseValidateNgnQuestion(q,qn,factIndex,checkIds,questionIds,explanation
       const rid=String(row?.id||'').trim(),cids=rowHits.get(rid)||[];
       if(!cids.length||!cids.some(cid=>!NEG_COL.test(colById.get(cid)||'')))continue;
       const r=(q.rationales||[]).find(x=>String(x.option||'').trim()===rid),ids=r&&(r.factIds||[]).length?r.factIds:(questionIds.length?questionIds:['']),found=[];
-      caseAuditTextValues(row.text,ids,factIndex,qn+' Matrix row '+rid,found,r&&r.supportType==='instantiated'?'instantiated':'direct',explanationValues,neutralValues);
+      caseAuditTextValues(row.text,ids,factIndex,qn+' Matrix row '+rid,found,r&&r.supportType==='instantiated'?'instantiated':'direct',explanationValues,neutralValues,_cache);
       for(const i of found)issues.push({sev:'warn',msg:i.msg+' (this Matrix row is keyed to an affirmative column; check it against the source)'});
     }
     return;
@@ -14875,8 +14931,8 @@ function itemAuditIsAnswerAccuracy(criterion){
 }
 function itemParseAuditVerdict(text){
   const raw=String(text||'');
-  // v21.10 (Phase 6 L3): strip leading Markdown list/blockquote markers and bold/italic/backtick wrappers per line, support em/en-dash WARN syntax, accept bare FAIL/REVIEW, and provide non-empty detail on unparseable responses.
-  const cleanLine=l=>l.trim().replace(/^(?:[-*+>•]\s+)+/,'').replace(/^(?:\*{1,3}|__|`)([\s\S]*?)(?:\*{1,3}|__|`)$/,'$1').replace(/^\*\*|\*\*$/g,'').trim();
+  // v21.10 (Phase 6 L3) + v24.0: strip leading Markdown list/blockquote markers, full-line wrappers, AND partial inline wrappers around the leading verdict keyword (e.g. "**FAIL** — Answer Accuracy").
+  const cleanLine=l=>l.trim().replace(/^(?:[-*+>•]\s+)+/,'').replace(/^(?:\*{1,3}|__|`)([\s\S]*?)(?:\*{1,3}|__|`)$/,'$1').replace(/^(?:\*{1,3}|__|`)+(PASS|FAIL|REVIEW|WARN)(?:\*{1,3}|__|`)+(?=\s|[—–\-:]|$)/i,'$1').replace(/^\*\*|\*\*$/g,'').trim();
   const lines=raw.split(/\r?\n/).map(cleanLine).filter(Boolean);
   const warns=[];
   let status='REVIEW',criterion='',detail='',verdictSeen=false; // v15.14: see below
@@ -15438,6 +15494,7 @@ function gizmoParseAnkiInput(rawText,sourceName=''){
   if(!delimiter){
     const pipeRows=gizmoParseDelimitedRecords(bodyPrefixBlank,'|');
     const tabRows=gizmoParseDelimitedRecords(bodyPrefixBlank,'\t');
+    const commaRows=gizmoParseDelimitedRecords(bodyPrefixBlank,',');
     const score=(rows)=>{
       if(!rows.length)return -1;
       const multi=rows.filter(r=>r.fields.length>=2).length;
@@ -15445,8 +15502,12 @@ function gizmoParseAnkiInput(rawText,sourceName=''){
       const twoExact=rows.filter(r=>r.fields.length===2).length;
       return multi*10+threeTag*4+twoExact*3-rows.filter(r=>r.fields.length>4).length*5;
     };
-    const ps=score(pipeRows),ts=score(tabRows);
-    delimiter=ts>ps?'\t':'|';
+    const ps=score(pipeRows),ts=score(tabRows),cs=score(commaRows);
+    const isCsvHint=/\.csv$/i.test(String(sourceName||''));
+    // v24.0: support headerless .csv decks when neither pipe nor tab yields multi-column records (or when .csv scores strictly best).
+    if(ps<=0&&ts<=0&&cs>0)delimiter=',';
+    else if(isCsvHint&&cs>=ps&&cs>=ts&&cs>0)delimiter=',';
+    else delimiter=ts>ps?'\t':'|';
   }
 
   const parsedRows=gizmoParseDelimitedRecords(bodyPrefixBlank,delimiter);
@@ -15989,8 +16050,8 @@ function paRunAnalysisWithEnv({cfg,analysisSlot,setResultSource,setHarvestState,
       if(failed.length)owned_setError('Synthesis part'+(failed.length>1?'s ':' ')+failed.map(f=>f.part).join(', ')+' of '+parts+' failed ('+failed.map(f=>f.message).join('; ')+'). The other parts are shown.');
     }catch(e){
       owned_setIsStreaming(false);
-      // v19.0: when a multi-part synthesis stops early on quota or cancel after earlier parts succeeded, merge the surviving parts into parsedTiers.
-      if(synthParts>1&&current()&&texts.some(t=>String(t||'').trim())){
+      // v19.0 + v24.0: use owns(run)&&sourceCurrent() instead of current() because Cancel aborts run.ctl.signal before catch runs.
+      if(synthParts>1&&analysisSlot.current.owns(run)&&sourceCurrent()&&texts.some(t=>String(t||'').trim())){
         const slots=Array.from({length:synthParts},(_,j)=>texts[j]||'');
         if(slots.some(t=>String(t||'').trim()&&paParseTiers(t))){for(let j=0;j<synthParts;j++)if(slots[j]&&!paParseTiers(slots[j]))slots[j]='';}
         if(slots.some(t=>String(t||'').trim())){const partialMerged=paMergeSynthesis(slots);owned_setOutput(partialMerged.text);owned_setParsedTiers(partialMerged.tiers);gotOutput=true;}
@@ -16062,15 +16123,19 @@ function nclexRunSplitWithEnv({addLog,qRanges,aRanges,nclexCallGemini,batchSize,
           try{part=await nclexCallGemini(NCLEX_AI_PAIR_PROMPT+qs+'\n\nANSWERS SECTION:\n'+as,signal);}
           catch(we){if(geminiHaltsBatch(we))throw we;track.notes.push('AI pairing window '+(w+1)+' failed: '+we.message);addLog(`  ⚠ AI pairing window ${w+1} failed: ${we.message}`);if(w<W-1)await _sleep(500,signal);continue;}
           if(!Array.isArray(part))continue;
+          let unnumSeq=0;
           for(const r of part){
-            // v19.0: normalize string question numbers like "Q12" or "#12" in AI pairing windows so seam deduplication and nclexMergePairs match numeric keys.
-            const row={number:Number(String(r&&r.number||'').trim().replace(/^(?:q(?:uestion)?\s*#?\s*|#\s*)/i,''))||0,question:String(r&&r.question||''),answer:String(r&&r.answer||''),matched:!!(r&&r.answer)};
+            // v19.0 + v24.0: normalize string question numbers like "Q12" or "#12", and assign unique negative keys for missing/non-numeric numbers so multiple unnumbered questions never collide on 0.
+            const rawNumStr=String(r&&r.number!=null?r.number:'').trim().replace(/^(?:q(?:uestion)?\s*#?\s*|#\s*)/i,'');
+            const parsedNum=/^\d+$/.test(rawNumStr)?Number(rawNumStr):0;
+            const mapKey=parsedNum>0?parsedNum:('unnum-'+(++unnumSeq));
+            const row={number:parsedNum,question:String(r&&r.question||''),answer:String(r&&r.answer||''),matched:!!(r&&r.answer)};
             if(!row.question.trim())continue;
-            const prev=byNum.get(row.number);
+            const prev=byNum.get(mapKey);
             // An overlapping seam can yield the same number twice; keep the fuller record.
             // v18.0 (review L18): length alone decided, so a longer copy with no answer replaced a matched copy and its
             // answer was lost. Length now decides only between copies that are equally matched.
-            if(!prev||(!prev.matched&&row.matched)||(row.matched===prev.matched&&row.question.length>prev.question.length))byNum.set(row.number,row);
+            if(!prev||(!prev.matched&&row.matched)||(row.matched===prev.matched&&row.question.length>prev.question.length))byNum.set(mapKey,row);
           }
           if(w<W-1)await _sleep(500,signal);
         }
@@ -16104,8 +16169,8 @@ function nclexRunSplitWithEnv({addLog,qRanges,aRanges,nclexCallGemini,batchSize,
           // The batch still holds each question's verbatim source text, so this costs nothing
           // and invents nothing.
           const srcByNum=new Map(batch.map(p=>[Number(p.number),p.question]));
-          // v19.0: normalize string question_number ("Q12", "#12") before srcByNum option repair and unmatchedNums lookup.
-          const fixed=result.map(q=>{const n=Number(String(q&&q.question_number||'').trim().replace(/^(?:q(?:uestion)?\s*#?\s*|#\s*)/i,''));return q&&typeof q==='object'&&Number.isFinite(n)?{...q,question_number:n}:q;}).map(q=>nclexRepairOptions(q,srcByNum.get(Number(q&&q.question_number)))).map(q=>q&&typeof q==='object'&&unmatchedNums.has(Number(q.question_number))?{...q,answer_unmatched:true}:q);
+          // v19.0 + v24.0: normalize string question_number ("Q12", "#12") only when non-empty digits (prevent Number('')===0 bogus collisions with srcByNum/unmatchedNums).
+          const fixed=result.map(q=>{const rawS=String(q&&q.question_number!=null?q.question_number:'').trim().replace(/^(?:q(?:uestion)?\s*#?\s*|#\s*)/i,'');const n=/^\d+$/.test(rawS)?Number(rawS):NaN;return q&&typeof q==='object'&&Number.isFinite(n)&&n>0?{...q,question_number:n}:q;}).map(q=>nclexRepairOptions(q,q&&Number(q.question_number)>0?srcByNum.get(Number(q.question_number)):undefined)).map(q=>q&&typeof q==='object'&&Number(q.question_number)>0&&unmatchedNums.has(Number(q.question_number))?{...q,answer_unmatched:true}:q);
           const nRepaired=fixed.filter(q=>q&&q.options_repaired).length;
           admit(seen,allQ,fixed.map(q=>({...q,id:uid()})),track);
           addLog(`    ✓ ${result.length} → ${allQ.length} unique${nRepaired?` (${nRepaired} choice list${nRepaired!==1?'s':''} restored from the page)`:''}`);
@@ -16238,6 +16303,8 @@ async function ngRunGeneratorWithEnv({cfg,log,K,generatorSlot,setArtifactSource,
 
     let logged=[],used=[],stems=Array.isArray(priorStems)?priorStems.slice(-60):[],auditInterrupted=false;
     let results=prevBatches.slice(),committedRun=false;
+    let pool=[],poolSize=0,preExcludedInPool=0,remainingPoolSize=0;
+    const allocatedAll=new Set(),citedAll=new Set();
     if(appendMode&&prevBatches.length){
       for(const pb of prevBatches)for(const q of ngSplitNumbered(pb.p3||'')){const st=ngStem(q.text);if(st&&!stems.includes(st))stems.push(st);}
       if(stems.length>60)stems=stems.slice(-60);
@@ -16250,15 +16317,15 @@ async function ngRunGeneratorWithEnv({cfg,log,K,generatorSlot,setArtifactSource,
       const activeScope=hasStructuredScope?nclexScope:null;
       const _kbBridge=typeof kbIncludeBridge==='boolean'&&kbIncludeBridge;
       const factView=kbFactView(K.knowledgeBase,{boxTableFirst:true});
-      const pool=ngBuildFactPool(factView,{tiers:kbTiers,conditionQuery:kbConditionFilter,scope:activeScope,includeBridge:_kbBridge});
-      const poolSize=ngPoolSize(pool);
+      pool=ngBuildFactPool(factView,{tiers:kbTiers,conditionQuery:kbConditionFilter,scope:activeScope,includeBridge:_kbBridge});
+      poolSize=ngPoolSize(pool);
       if(!poolSize)throw new Error('The current Knowledge Base filters contain no facts. Include another tier or clear the condition filter.');
       // v22.4: build case-normalized exclusion set from ledger + active appended batches so continuation runs never overlap.
       const preExLower=new Set();
       if(excludeFactIds&&typeof excludeFactIds!=='string'&&typeof excludeFactIds[Symbol.iterator]==='function')for(const id of excludeFactIds)if(id)preExLower.add(String(id).toLowerCase());
       if(appendMode)for(const pb of prevBatches)for(const id of (pb&&pb.factIds)||[])if(id)preExLower.add(String(id).toLowerCase());
       const preExcludedPoolIds=new Set();
-      let preExcludedInPool=0;
+      preExcludedInPool=0;
       const preUsedTopicKeys=new Set(excludeTopicKeys&&typeof excludeTopicKeys!=='string'&&typeof excludeTopicKeys[Symbol.iterator]==='function'?[...excludeTopicKeys].map(x=>typeof genLedgerTopicKey==='function'?genLedgerTopicKey(x):String(x||'').trim().toLowerCase()).filter(Boolean):[]);
       const _ngPoolTk=g=>typeof genLedgerTopicKey==='function'?genLedgerTopicKey(g):(g?((String(g.condition||g.name||g.id||'').replace(/\s+/g,' ').trim().toLowerCase())+(g.entityKind?'::'+String(g.entityKind).trim().toLowerCase():'')):'');
       if(preExLower.size){
@@ -16271,7 +16338,7 @@ async function ngRunGeneratorWithEnv({cfg,log,K,generatorSlot,setArtifactSource,
           if(gHit){const tk=_ngPoolTk(g);if(tk)preUsedTopicKeys.add(tk);}
         }
       }
-      const remainingPoolSize=Math.max(0,poolSize-preExcludedInPool);
+      remainingPoolSize=Math.max(0,poolSize-preExcludedInPool);
       if(preExLower.size&&remainingPoolSize<=0)throw new Error('All '+poolSize+' fact(s) in this scope have already been used in prior generations. Reset used history or widen your scope to generate more.');
       const kbPacket=allocMode?'':((activeScope||_kbBridge||preExLower.size)?kbForNCLEX(factView,{tiers:kbTiers,conditionQuery:kbConditionFilter,...(activeScope?{scope:activeScope}:{}),...(_kbBridge?{includeBridge:true}:{}),...(preExLower.size?{excludeFactIds:preExLower}:{})}):kbForNCLEX(factView,{tiers:kbTiers,conditionQuery:kbConditionFilter}));
       if(!allocMode)fileParts.push({text:`═══ STRUCTURED P-LATE KNOWLEDGE BASE ═══
@@ -16302,7 +16369,7 @@ ${typeof NCLEX_PLATE_TRAP_RULES==='string'?NCLEX_PLATE_TRAP_RULES+'\n\n':''}${kb
         const factCount=kbPacket.split('\n').filter(Boolean).length;
         owned_log('✓ Knowledge base ready: '+factCount+' selected facts across '+factView.conditions.length+' conditions and entries'+(preExcludedInPool?' ('+preExcludedInPool+' prior excluded)':'')+'.','ok');
       }
-      const usedFactIds=new Set(preExcludedPoolIds);const allocatedAll=new Set();const citedAll=new Set();
+      const usedFactIds=new Set(preExcludedPoolIds);
 
       let produced=0;
       for(let b=1;b<=numBatches;b++){
@@ -16496,6 +16563,9 @@ Each KBFACT row is source-grounded with a stable fact ID, P-LATE bucket, tier, s
             if(repairable.length&&!auditInterrupted){
               owned_log('  Repairing '+repairable.length+' item(s), one round, no re-audit...','warn');
               const {model:gModel,level:gLevel}=cfg.forTool('nclexgen');
+              let repairQuotaFails=0;
+              // v24.0: add 2-strike quota circuit breaker & geminiHaltsBatch halt in NCLEX repair pool matching CaseStudyGenerator.
+              try{
               await itemRunPool(repairable,AUDIT_POOL_WIDTH,async(r)=>{
                 try{
                   const k=keyItems.get(r.num);
@@ -16505,9 +16575,9 @@ Each KBFACT row is source-grounded with a stable fact ID, P-LATE bucket, tier, s
                   const fixed=extractJSON(out);
                   const repairShape=ngRepairShapeIssues(fixed);if(repairShape.length)throw new Error(repairShape.map(i=>i.msg).join('; '));
                   if(fixed.options.map(o=>o.label).join('|')!==r.item.options.map(o=>o.label).join('|'))throw new Error('repair changed the original option labels');
-                  // v19.0: reject no-op repairs (retain FAIL when normalized [stem, options, answer, rationales] did not change) and preserve multi-line Strategy blocks.
+                  // v19.0 + v24.0: strip trailing (Source: ...) from origAns before comparing to fixed.correctLabel so no-op repairs cannot bypass the guard.
                   const _normRepair=s=>String(s||'').replace(/\s+/g,' ').trim();
-                  const origAns=_normRepair((String(keyRaw||'').match(/^\s*(?:\d+[.)]\s*)?ANSWER:\s*([^\n]+)/im)||[])[1]||'');
+                  const origAns=_normRepair(((String(keyRaw||'').match(/^\s*(?:\d+[.)]\s*)?ANSWER:\s*([^\n]+)/im)||[])[1]||'').replace(/\(\s*Sources?\s*:[^)]*\)\s*$/i,''));
                   const origWhys=[...String(keyRaw||'').matchAll(/^\s*Why\s+([A-Z])\s+is\s+(?:correct|wrong|incorrect)\s*:\s*([^\n]+)$/gim)].map(m=>{const body=m[2].replace(/\(\s*Sources?\s*:[^)]*\)\s*$/i,'').trim();return m[1].toUpperCase()+':'+_normRepair(body);}).join('|');
                   const fixedWhys=fixed.rationales.map(x=>String(x.label||'').trim().toUpperCase()+':'+_normRepair(String(x.text||'').replace(/\(\s*Sources?\s*:[^)]*\)\s*$/i,''))).join('|');
                   if(_normRepair(fixed.stem)===_normRepair(r.item.stem)&&fixed.options.map(o=>_normRepair(o.text)).join('|')===r.item.options.map(o=>_normRepair(o.text)).join('|')&&_normRepair(fixed.correctLabel).toUpperCase()===origAns.toUpperCase()&&fixedWhys===origWhys)throw new Error('repair returned an unchanged item');
@@ -16532,9 +16602,12 @@ Each KBFACT row is source-grounded with a stable fact ID, P-LATE bucket, tier, s
                   owned_log('    ✓ Q'+r.num+' repaired'+(fixed.repairNote?' — '+fixed.repairNote:''),'ok');
                 }catch(e){
                   if(e.name==='AbortError')throw e;
+                  if(geminiHaltsBatch(e)){repairQuotaFails=2;owned_log('    ✗ Q'+r.num+' repair halted ('+(e.message||e)+') — stopping remaining repairs.','err');throw Object.assign(new Error('repair halted'),{repairStop:true});}
+                  if(isQuotaError(e)){repairQuotaFails++;if(repairQuotaFails>=2){owned_log('    ✗ Q'+r.num+' repair hit quota repeatedly — stopping remaining repairs.','err');throw Object.assign(new Error('repair quota'),{repairStop:true});}}
                   owned_log('    ✗ Q'+r.num+' repair failed: '+(e.message||e)+' (original kept)','err');
                 }
               },ctl.signal);
+              }catch(re){if(!re?.repairStop)throw re;}
               // Re-run the deterministic pass over the spliced worksheet. Repaired items are
               // deliberately NOT re-audited: one round, and anything still failing surfaces.
               wsIssues=validateNCLEXWorksheet(workRaw,size,worksheetContract);
@@ -16592,6 +16665,18 @@ Each KBFACT row is source-grounded with a stable fact ID, P-LATE bucket, tier, s
       if(produced<targetCount)owned_log('ⓘ Produced fewer than the '+targetCount+' target. The source may not support more non-duplicate questions.','warn');
       if(generatorSlot.current.current(operation))setAuditState(runAudit?(auditInterrupted?'interrupted':'complete'):'disabled');
     }catch(e){
+      // v24.0: if Batch 1+ succeeded before cancel/quota stop, still publish coverage & Fact Inspector provenance for surviving validated batches.
+      if(generatorSlot.current.owns(operation)&&results.some(r=>r.qCount>0)){
+        if(allocMode&&allocatedAll.size>0){
+          const uncovered=[...allocatedAll].filter(id=>!citedAll.has(id));
+          const byId=new Map();for(const g of pool)for(const f of g.facts)byId.set(f.id,{...f,condition:g.condition});
+          const remainingAfter=Math.max(0,remainingPoolSize-allocatedAll.size);
+          setCoverage({allocated:allocatedAll.size,cited:citedAll.size,poolSize,priorExcluded:preExcludedInPool,uncovered:uncovered.map(id=>byId.get(id)).filter(Boolean),unallocated:remainingAfter,conceptBreakdown:ngConceptCoverage(pool,allocatedAll,citedAll)});
+        }
+        if(K.registerArtifact&&currentSourceKB.current===source.sourceKB){
+          K.registerArtifact('nclexQuestions',results.filter(r=>r.qCount>0&&!(r.wsIssues||[]).some(x=>x.sev==='error')).map(r=>({id:'batch-'+r.n,factIds:r.factIds||[],label:'NCLEX batch '+r.n+' ('+r.qCount+' question'+(r.qCount===1?'':'s')+')'})),{sourceKB:source.sourceKB});
+        }
+      }
       if(generatorSlot.current.owns(operation))setAuditState(e.name==='AbortError'?'interrupted':'failed');
       // v18.0 (review L34): Cancel aborts the run's signal and owned_log drops every line once it is aborted, so "Cancelled."
       // never appeared and a cancelled run looked complete. It is logged while this run still owns the slot.
@@ -17205,7 +17290,14 @@ function caSegmentMaterials(docs,maxChars=160000){
     cur=[];curLen=0;curFiles=new Set();
   };
   for(const d of lectures){
-    const units=Array.isArray(d.units)&&d.units.length?d.units:[{kind:'unit',n:1,text:d.text}];
+    const rawUnits=Array.isArray(d.units)&&d.units.length?d.units:[{kind:'unit',n:1,text:d.text}];
+    // v24.0: slice oversized single-unit .txt/.md lecture files into segBudget chunks just like the anchor-only path so one large file never overflows 160k chars.
+    const units=[];
+    for(const u of rawUnits){
+      const t=String(u.text||'');
+      if(t.length<=segBudget){units.push({n:u.n||1,text:t});continue;}
+      for(let pos=0;pos<t.length;pos+=segBudget)units.push({n:u.n||1,text:t.slice(pos,pos+segBudget)});
+    }
     let buf=[],bufLen=0;
     const pushBuf=(startN,endN)=>{
       if(!buf.length)return;
@@ -17257,19 +17349,26 @@ async function caRunAnalysisWithEnv({cfg,course,exam,notes,files,fileRoles,abort
       const tailHint=caBuildExamTailoringHint(tExam);
       const userPrompt=`TARGET COURSE: ${tCourse}\nTARGET EXAM: ${tExam}`+(tailHint?`\n${tailHint}`:'')+(String(notes||'').trim()?`\nINSTRUCTOR / STUDENT NOTES:\n${String(notes).trim()}`:'')+(segs.length>1?`\nSEGMENT: ${si+1} of ${segs.length} (extract all exam-relevant syllabus/slide coverage in this segment; segments will be merged downstream without dropping content).`:'')+`\n\nUPLOADED CURRICULUM MATERIALS:\n${seg.text}`;
       try{
-        const raw=await geminiRequest(cfg.apiKey,model,{
-          systemInstruction:{parts:[{text:COURSE_ANALYZER_PROMPT}]},
-          contents:[{parts:[{text:userPrompt}]}],
-          generationConfig:{responseMimeType:'application/json',responseJsonSchema:COURSE_ANALYZER_JSON_SCHEMA,thinkingConfig:{thinkingLevel:level}}
-        },{signal:ctl.signal,retries:2,stream:true});
+        // v24.0: route through callGemini so Course Analyzer inherits maxOutputTokens, SAFETY_SETTINGS, and Argon/Carbon thinking validation, and halt on fatal/deferred errors via geminiHaltsBatch.
+        const raw=await callGemini(cfg.apiKey,model,[{text:userPrompt}],{
+          thinkingLevel:level,
+          systemInstruction:COURSE_ANALYZER_PROMPT,
+          generationConfig:{responseMimeType:'application/json',responseJsonSchema:COURSE_ANALYZER_JSON_SCHEMA},
+          signal:ctl.signal,retries:2,stream:true
+        });
         const parsed=extractJSON(raw);
         parts.push(parsed);
         setProg(35+Math.round(((si+1)/segs.length)*62));
         log(`  ✓ Segment ${si+1}/${segs.length} complete`,'ok');
       }catch(segErr){
-        if(segErr?.name==='AbortError'||ctl.signal.aborted||segs.length===1||(typeof isQuotaError==='function'&&isQuotaError(segErr))||segErr?.status===401||segErr?.status===403)throw segErr;
+        if(segErr?.name==='AbortError'||ctl.signal.aborted||segs.length===1)throw segErr;
         const sm=typeof redactApiSecrets==='function'?redactApiSecrets(segErr?.message||String(segErr),cfg.apiKey):String(segErr?.message||segErr);
         missing.push(`${seg.label} failed: ${sm}`);
+        if(typeof geminiHaltsBatch==='function'&&geminiHaltsBatch(segErr)){
+          if(!parts.length)throw segErr;
+          log(`  ⚠ Segment ${si+1}/${segs.length} failed (${sm}) — halting remaining segments and keeping ${parts.length} completed segment(s)`,'warn');
+          break;
+        }
         log(`  ⚠ Segment ${si+1}/${segs.length} failed (${sm}) — continuing with remaining segments`,'warn');
       }
     }
@@ -17417,7 +17516,9 @@ async function caseRunBatchWithEnv({cfg,batchPlan,waveConfig=null,initialPriorTi
           const ovr={condition:waveCond,facts:waveFacts,sufficiency:waveSuff,priorTitles:liveTitles.slice(-20),priorUsedIds:new Set(liveEx),waveIndex:w+1,keepLogs:true,packetId:'pkt-'+Date.now().toString(36)+'-w'+w+'-'+uid().slice(0,4),completed:false,halted:'',citedFactIds:[],citedTopicKeys:[],errCount:0,caseTitle:''};
           batchOverrideRef.current=ovr;
           try{await run();}finally{batchOverrideRef.current=null;}
+          let consecutiveStructFails=0;
           if(ovr.completed){
+            consecutiveStructFails=0;
             completedCount++;
             if(ovr.caseTitle)liveTitles.push(ovr.caseTitle);
             if(ovr.errCount===0&&Array.isArray(ovr.citedFactIds)&&ovr.citedFactIds.length){
@@ -17429,6 +17530,11 @@ async function caseRunBatchWithEnv({cfg,batchPlan,waveConfig=null,initialPriorTi
               for(const f of freshFacts)liveEx.add(String(f.id||'').toLowerCase());
               if(waveSlice&&Array.isArray(waveSlice.entries))for(const e of waveSlice.entries){const tk=_wTk(e);if(tk)liveTopics.add(tk);}
             }
+          }else if(!ovr.halted&&!isCancelled()){
+            // v24.0: advance wave cursor locally on structural/MAX_TOKENS/JSON failures so multi-wave never retries the exact same failing payload up to 8x.
+            for(const f of freshFacts)liveEx.add(String(f.id||'').toLowerCase());
+            if(waveSlice&&Array.isArray(waveSlice.entries))for(const e of waveSlice.entries){const tk=_wTk(e);if(tk)liveTopics.add(tk);}
+            log('⚠ Wave '+(w+1)+' did not produce a valid case — advancing past its fact slice to avoid repeating a failing call.','warn');
           }
           if(isCancelled()||ovr.halted==='abort'){halted='abort';break;}
           if(ovr.halted==='quota'){
@@ -18222,6 +18328,11 @@ async function ankiRunSourceAuditWithEnv(env){
         }catch(e){
           if(!guard())return;
           response.finishedAt=new Date().toISOString();if(e.name==='AbortError')response.aborted=true;
+          // v24.0: V4 JSON-mode MAX_TOKENS rejects with e.truncated=true; quarantine the oversized group with partialText and continue running remaining independent groups.
+          if(e&&e.truncated){
+            response.raw=e.partialText||'';response.truncated=true;
+            failure(group,response,'truncated',e);publish('running');continue;
+          }
           failure(group,response,'transport',e);publish(e.name==='AbortError'?'cancelled':'failed',errorText(e));return;
         }
         if(!guard())return;
@@ -18512,6 +18623,8 @@ async function n2aRunImagesWithEnv(env){
     const ac=new AbortController();abortRef.current=ac;
     // The script's default model and its thinking levels: low to read images, high to answer.
     const model=cfg.hydrogenModel;
+    // v24.0: clamp xhigh -> high when Hydrogen slot is pointed at an Argon or Carbon model ID.
+    const safeThinking=(thinking==='xhigh'&&((typeof geminiIsArgon==='function'&&geminiIsArgon(model))||(typeof geminiIsCarbon==='function'&&geminiIsCarbon(model))))?'high':thinking;
     if(fresh){cacheRef.current=i2aEmptyCache();setCacheCount(0);}
     try{
       const ordered=[...images].sort((a,b)=>i2aNaturalCompare(a.name,b.name)),prepared=[];
@@ -18526,15 +18639,16 @@ async function n2aRunImagesWithEnv(env){
         if(Array.isArray(parts)&&parts[0]?.text===I2A_TRANSCRIBE_PROMPT&&parts.length>1){sys=I2A_TRANSCRIBE_PROMPT;parts=parts.slice(1);}
         else if(Array.isArray(parts)&&parts.length===1&&typeof parts[0]?.text==='string'&&parts[0].text.startsWith(I2A_ANSWER_PROMPT)){sys=I2A_ANSWER_PROMPT;parts=[{text:parts[0].text.slice(I2A_ANSWER_PROMPT.length)}];schema=I2A_ANSWER_JSON_SCHEMA;}
         // v22.6: enable SSE streaming keep-alives (stream:true) on NCLEX-to-Anki image transcription/answering to prevent proxy timeouts.
-        const text=await callGemini(cfg.apiKey,model,parts,{thinkingLevel:level,signal:ac.signal,retries:4,stream:true,...(sys?{systemInstruction:sys}:{}),generationConfig:{responseMimeType:'application/json',responseJsonSchema:schema}});
+        const safeLevel=(level==='xhigh'&&((typeof geminiIsArgon==='function'&&geminiIsArgon(model))||(typeof geminiIsCarbon==='function'&&geminiIsCarbon(model))))?'high':level;
+        const text=await callGemini(cfg.apiKey,model,parts,{thinkingLevel:safeLevel,signal:ac.signal,retries:4,stream:true,...(sys?{systemInstruction:sys}:{}),generationConfig:{responseMimeType:'application/json',responseJsonSchema:schema}});
         try{return extractJSON(text);}catch(e){throw new Error(/No JSON/.test(e.message)?"no JSON in Gemini's reply":"malformed JSON in Gemini's reply");}
       };
-      const r=await i2aConvert({images:prepared,gemini,halts:geminiHaltsBatch,model,cache:cacheRef.current,deck,extraTags,sourceTag:sourceTag.trim(),aiAnswers,thinking,log:m=>pushLog(m),onProgress:(current,total)=>setProgress({current,total})});
+      const r=await i2aConvert({images:prepared,gemini,halts:geminiHaltsBatch,model,cache:cacheRef.current,deck,extraTags,sourceTag:sourceTag.trim(),aiAnswers,thinking:safeThinking,log:m=>pushLog(m),onProgress:(current,total)=>setProgress({current,total})});
       setCacheCount(Object.keys(cacheRef.current.images).length);
       // v21.10 (Phase 6 L1): drop discarded n2aAnkiFileText call (NCLEXToAnki derives result.text reactively via useMemo).
       setResults(p=>({...p,images:{...r,initExtraTags:extraTags.filter(t=>t.trim()).map(n2aTagSafe),outName:'nclex_images_anki.txt'}}));
     }catch(e){if(e?.name==='AbortError'||ac.signal.aborted){if(!results.images?.cards?.length)setError('Cancelled.');}else setError(e.message||String(e));}
-    finally{abortRef.current=null;setBusy(false);}
+    finally{if(abortRef.current===ac)abortRef.current=null;setBusy(false);}
   };
 
   return runImages();
@@ -18949,10 +19063,11 @@ async function caseRunSingleWithEnv(env){
             await itemRunPool(repairable,AUDIT_POOL_WIDTH,async(r)=>{
               try{
                 const visible=caseAuditPayload(parsed,r.stageNumber,r.q);
+                // v24.0: enable SSE streaming keep-alives on Case Study repair (matching NCLEX repair) and drop unused stageNumber prop.
                 const out=await ownedCallGemini(cfg.apiKey,model,[{text:caseBuildRepairPrompt({
-                  conditionName:runCond.name,facts:runFacts,stageNumber:r.stageNumber,
+                  conditionName:runCond.name,facts:runFacts,
                   q:r.q,criterion:r.criterion,visibleContext:visible})}],
-                  {thinkingLevel:level,signal:ctl.signal,retries:1,generationConfig:{responseMimeType:'application/json',...(typeof CASE_REPAIR_JSON_SCHEMA==='object'?{responseJsonSchema:CASE_REPAIR_JSON_SCHEMA}:{})}});
+                  {thinkingLevel:level,signal:ctl.signal,retries:1,stream:true,generationConfig:{responseMimeType:'application/json',...(typeof CASE_REPAIR_JSON_SCHEMA==='object'?{responseJsonSchema:CASE_REPAIR_JSON_SCHEMA}:{})}});
                 let fixed=extractJSON(out);
                 if(!fixed||!fixed.stem||!Array.isArray(fixed.options))throw new Error('repair returned no usable item');
                 // v15.14: rebuild rather than mutate. `parsed` is the SAME object already
@@ -19310,18 +19425,34 @@ function nclexProKbMeta(kb){
   const course=String((kb&&kb.metadata&&kb.metadata.course)||'').trim();
   const exam=String((kb&&kb.metadata&&kb.metadata.exam)||'').trim();
   const examKey=[course,exam].filter(Boolean).join(' · ');
-  const canonBucket=b=>b==='BriefPatho'?'Patho':(b==='Assess'||b==='Tests')?'Analyze':b==='Treatments'?'Treat':(b||'');
+  // v24.0: honor kbResolveLegacyAssessBucket (separating bedside Look / pre-procedure Treat / Evaluate from Analyze) and read kbFactView so standalone entities inherit inferred concepts.
+  const canonBucket=(f,isMed)=>{
+    const b=typeof f==='string'?f:(f&&f.latteBucket);
+    if(b==='BriefPatho')return'Patho';
+    if(b==='Tests')return'Analyze';
+    if(b==='Treatments')return'Treat';
+    if(b==='Assess'){
+      if(f&&typeof f==='object'&&typeof kbResolveLegacyAssessBucket==='function')return kbResolveLegacyAssessBucket(f,isMed).bucket;
+      return'Analyze';
+    }
+    return b||'';
+  };
   const factMap=new Map(),condByNorm=new Map(),conceptByNorm=new Map();
   const normSlug=s=>String(s||'').replace(/([a-z0-9])([A-Z])/g,'$1 $2').replace(/[_-]+/g,' ').replace(/\s+/g,' ').trim().toLowerCase();
+  const view=kb&&typeof kbFactView==='function'?kbFactView(kb):null;
   const groups=[];
-  if(kb&&Array.isArray(kb.conditions))groups.push(...kb.conditions);
-  for(const col of ['medications','diagnostics','scoringTools']){
-    if(kb&&Array.isArray(kb[col]))for(const e of kb[col])if(e)groups.push(e);
+  if(view&&Array.isArray(view.conditions))groups.push(...view.conditions);
+  else{
+    if(kb&&Array.isArray(kb.conditions))groups.push(...kb.conditions);
+    for(const col of ['medications','diagnostics','scoringTools']){
+      if(kb&&Array.isArray(kb[col]))for(const e of kb[col])if(e)groups.push(e);
+    }
   }
   let totalFacts=0,lastId='';
   const sigParts=[];
   for(const g of groups){
     if(!g)continue;
+    const isMed=g.entityKind==='medication';
     const gName=String(g.name||'').trim();
     const gConcept=String(g.entryRole==='concept'?g.name:(g.concept||'')).trim();
     if(gName){
@@ -19338,7 +19469,7 @@ function nclexProKbMeta(kb){
       factMap.set(fid,{
         id:fid,
         tier:Number(f.tier)||1,
-        bucket:canonBucket(f.latteBucket),
+        bucket:canonBucket(f,isMed),
         trapRole:f.trapRole?String(f.trapRole).trim():'',
         clinicalLayer:f.clinicalLayer==='bridge'?'bridge':'rn',
         conditionName:g.entryRole==='concept'?'':gName,
@@ -19376,8 +19507,17 @@ function nclexProKbMeta(kb){
   };
   return{course,exam,examKey,kbKey,factMap,condByNorm,conceptByNorm,normSlug,resolveFactMeta};
 }
-// v23.2: deterministic Anki-compatible hierarchical tag array for synced NCLEX questions, Case Study items, and Flashcards.
-const NCLEX_PRO_TRAP_TAG_MAP={'twin-cue':'TwinContrast','twin-rx-opposite':'TwinContrast','trend-slope':'TrendSlope','pseudo-improvement':'PseudoImprovement','therapy-overshoot':'TherapyOvershoot','bedside-first':'BedsideFirst','first-action':'BedsideFirst','ordered-escalation':'OrderedEscalation','hold-triangle':'HoldTriangle','dynamic-monitor':'DynamicMonitor','never-click':'NeverClick'};
+// v23.2 + v24.0: canonical trap-tag normalizer shared across Questions, Cases, Anki Flashcards, and FSRS Prescription analytics.
+const NCLEX_PRO_TRAP_TAG_MAP={'twin-cue':'TwinContrast','twin-rx-opposite':'TwinContrast','twincontrast':'TwinContrast','trend-slope':'TrendSlope','trendslope':'TrendSlope','pseudo-improvement':'PseudoImprovement','pseudoimprovement':'PseudoImprovement','therapy-overshoot':'TherapyOvershoot','therapyovershoot':'TherapyOvershoot','bedside-first':'BedsideFirst','first-action':'BedsideFirst','bedsidefirst':'BedsideFirst','ordered-escalation':'OrderedEscalation','orderedescalation':'OrderedEscalation','hold-triangle':'HoldTriangle','holdtriangle':'HoldTriangle','dynamic-monitor':'DynamicMonitor','dynamicmonitor':'DynamicMonitor','never-click':'NeverClick','neverclick':'NeverClick'};
+function nclexProCanonTrapTag(raw){
+  const s=String(raw||'').trim().replace(/^Trap::/i,'');
+  if(!s)return'';
+  const low=s.toLowerCase();
+  if(Object.prototype.hasOwnProperty.call(NCLEX_PRO_TRAP_TAG_MAP,low))return NCLEX_PRO_TRAP_TAG_MAP[low];
+  const compact=low.replace(/[^a-z0-9]/g,'');
+  if(Object.prototype.hasOwnProperty.call(NCLEX_PRO_TRAP_TAG_MAP,compact))return NCLEX_PRO_TRAP_TAG_MAP[compact];
+  return s;
+}
 function nclexProComposeTags({tier=0,conceptNames=[],conditionNames=[],plateBuckets=[],trapRoles=[],clinicalLayer='rn',course='',exam='',cjmm='',extraTags=[]}={}){
   const slug=s=>String(s||'').trim().replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
   const out=[],seen=new Set();
@@ -19757,14 +19897,14 @@ function nclexProConvertAnkiDeck(notes,batch,kb,opts={}){
       }else if((tm=tok.match(/^Concept::(.+)$/i))){
         const human=uncamel(tm[1]);
         tagConcepts.add(km.conceptByNorm.get(km.normSlug(human))||human);
-      }else if((tm=tok.match(/^Trap::(.+)$/i)))trapTags.add(tm[1]);
+      }else if((tm=tok.match(/^Trap::(.+)$/i))){const ct=nclexProCanonTrapTag(tm[1]);if(ct)trapTags.add(ct);}
       else if((tm=tok.match(/^Scope::(.+)$/i)))scopeRole=tm[1];
       else if(/^Layer::NPBridge$/i.test(tok))clinicalLayer='bridge';
     }
     const fm=km.resolveFactMeta(Array.isArray(n.factIds)?n.factIds:[]);
     for(const cn of fm.conditionNames)tagConds.add(cn);
     for(const cn of fm.conceptNames)tagConcepts.add(cn);
-    for(const tr of fm.trapRoles)trapTags.add(tr);
+    for(const tr of fm.trapRoles){const ct=nclexProCanonTrapTag(tr);if(ct)trapTags.add(ct);}
     const lookup=nclexProKbTagLookup(srcKb,rawText+' '+String(n.extra||''),[...tagConcepts],[...tagConds]);
     const finalBucket=plateBucket||fm.plateBuckets[0]||'';
     const finalTier=tagTier||fm.tier||1;
@@ -19850,42 +19990,101 @@ function nclexProFetch(url,opts={},expectedOrigin=''){
   });
 }
 
-// v22.6: shared base64/AES-GCM/PBKDF2 session helper with in-memory key cache, URI-encoded secret scrubbing, and timestamped LWW tombstone normalization.
+// v22.6 + v24.0: shared base64/AES-GCM/PBKDF2 session helper with SHA-256-hashed cache keys (never storing raw passphrase in heap keys), 32 MB bounded gunzip, prototype-safe maps, O(S) case cd compaction, and 409 current reuse.
+const NCLEX_PRO_MAX_GUNZIP_BYTES=32*1024*1024;
+const NCLEX_PRO_MAX_UPLOAD_BYTES=6*1024*1024;
+const _nclexProBadKey=k=>!k||k==='__proto__'||k==='constructor'||k==='prototype';
 const _nclexProVaultKeyCache=new Map();
 function nclexProClearVaultKeyCache(){_nclexProVaultKeyCache.clear();}
+if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){try{window.addEventListener('pagehide',nclexProClearVaultKeyCache);}catch{}}
 function nclexProB64ToBytes(b64){const bin=atob(b64),arr=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);return arr;}
 function nclexProBytesToB64(u8){let bin='';for(let i=0;i<u8.length;i+=0x8000)bin+=String.fromCharCode.apply(null,u8.subarray(i,i+0x8000));return btoa(bin);}
-function nclexProScrubSecret(msg,pass){
+function nclexProScrubSecret(msg,...secrets){
   let s=String(msg||'');
-  const p=String(pass||'');
-  if(p.length>=4){
-    s=s.split(p).join('[redacted]');
-    const enc=encodeURIComponent(p);
-    if(enc!==p)s=s.split(enc).join('[redacted]');
+  for(const raw of secrets){
+    const p=String(raw||'');
+    if(p.length>=4){
+      s=s.split(p).join('[redacted]');
+      const enc=encodeURIComponent(p);
+      if(enc!==p)s=s.split(enc).join('[redacted]');
+    }
   }
   return s;
 }
 function nclexProNormalizeTombstoneMap(tsMapRaw,legacyIdsRaw,fallbackTs){
-  const out={};
+  const out=Object.create(null);
   if(tsMapRaw&&typeof tsMapRaw==='object'&&!Array.isArray(tsMapRaw)){
-    for(const [id,ts] of Object.entries(tsMapRaw))if(id&&typeof ts==='string'&&ts)out[id]=ts;
+    for(const [id,ts] of Object.entries(tsMapRaw))if(!_nclexProBadKey(id)&&typeof ts==='string'&&ts)out[id]=ts;
   }
   const legTs=(typeof fallbackTs==='string'&&fallbackTs)?fallbackTs:NCLEX_PRO_LEGACY_TOMBSTONE_TS;
   if(Array.isArray(legacyIdsRaw)){
-    for(const id of legacyIdsRaw)if(id&&!Object.prototype.hasOwnProperty.call(out,id))out[id]=legTs;
+    for(const id of legacyIdsRaw)if(!_nclexProBadKey(id)&&!Object.prototype.hasOwnProperty.call(out,id))out[id]=legTs;
   }
   return out;
 }
-// v23.4: NCLEX Pro vault v2 requires kdfVersion=2, bounded iterations [200000, 2000000], distinct >=16-byte salts with domain separation
-// ('nclex-auth-v2:' / 'nclex-enc-v2:'), endpoint-bound AES-GCM AAD ('nclex-v2:<blobKey>'), and gzip-compressed sync blobs; v1 raw-salt
-// no-AAD uncompressed sessions fail auth/decryption against the v2 vault.
+async function nclexProBoundedGunzipText(u8,maxBytes=NCLEX_PRO_MAX_GUNZIP_BYTES){
+  if(typeof DecompressionStream==='undefined')throw new Error('Browser does not support gzip decompression required for NCLEX Pro v2 vault.');
+  const ds=new DecompressionStream('gzip');
+  const reader=new Blob([u8]).stream().pipeThrough(ds).getReader();
+  const chunks=[];let total=0;
+  try{
+    while(true){
+      const {done,value}=await reader.read();
+      if(done)break;
+      if(!value||!value.byteLength)continue;
+      total+=value.byteLength;
+      if(total>maxBytes){
+        try{await reader.cancel();}catch{}
+        throw new Error('Decompressed vault payload exceeds '+Math.round(maxBytes/(1024*1024))+' MB safety ceiling.');
+      }
+      chunks.push(value);
+    }
+  }finally{try{reader.releaseLock();}catch{}}
+  const merged=new Uint8Array(total);let off=0;
+  for(const c of chunks){merged.set(c,off);off+=c.byteLength;}
+  return new TextDecoder('utf-8').decode(merged);
+}
+// v24.0: compact O(S^2) repeated stage clinical data inside multi-stage cases into O(S) cdDelta/cdInherit before 6 MB cloud upload (reconstructed seamlessly by NCLEX Pro rebuildCombinedBank).
+function nclexProCompactCaseClinicalData(items){
+  const prevByCase=new Map();
+  const fields=['history','vitals','labs','orders','notes'];
+  return (items||[]).map(raw=>{
+    if(!raw||!raw.csId||!raw.cd||typeof raw.cd!=='object')return raw;
+    const prev=prevByCase.get(raw.csId);
+    const cur=raw.cd;
+    prevByCase.set(raw.csId,{...cur});
+    if(!prev){
+      const {cd,...rest}=raw;
+      return {...rest,cdDelta:{...cd}};
+    }
+    let identical=true;
+    const delta={};
+    for(const f of fields){
+      const pVal=typeof prev[f]==='string'?prev[f]:'';
+      const cVal=typeof cur[f]==='string'?cur[f]:'';
+      if(cVal===pVal)continue;
+      identical=false;
+      if(pVal&&cVal.startsWith(pVal+'\n\n'))delta[f]=cVal.slice(pVal.length+2);
+      else if(pVal&&cVal.startsWith(pVal+'\n'))delta[f]=cVal.slice(pVal.length+1);
+      else return raw; // non-prefix mutation: fall back safely to full cd
+    }
+    for(const [k,v] of Object.entries(cur)){
+      if(fields.includes(k))continue;
+      if(v!==prev[k]){identical=false;delta[k]=v;}
+    }
+    const {cd,...rest}=raw;
+    if(identical)return {...rest,cdInherit:true};
+    return {...rest,cdDelta:delta};
+  });
+}
+// v23.4 + v24.0: NCLEX Pro vault v2 with crypto.subtle guard, bounded salt lengths, SHA-256 hashed cache key, and 32 MB gunzip cap.
 async function nclexProVaultSession(rawUrl,passphrase,onStatus){
+  if(!globalThis.crypto||!globalThis.crypto.subtle)throw new Error('Web Crypto (crypto.subtle) is unavailable on this origin; open Study Suite via HTTPS or localhost.');
   const pass=String(passphrase||'');
   if(!pass)throw new Error('Enter your NCLEX Pro vault passphrase in Study Settings first.');
   const candidate=String(rawUrl||nclexProLoadUrl()||'').trim();
   if(!candidate)throw new Error('Configure your NCLEX Pro Vault URL in Study Settings first.');
   const base=nclexProNormalizeUrl(candidate);
-  const scrub=m=>nclexProScrubSecret(m,pass);
   onStatus?.('Connecting to NCLEX Pro vault…');
   const metaRes=await nclexProFetch(base+'/api/meta',{cache:'no-store'},base);
   if(!metaRes.ok)throw new Error('Could not reach NCLEX Pro vault ('+metaRes.status+').');
@@ -19896,14 +20095,16 @@ async function nclexProVaultSession(rawUrl,passphrase,onStatus){
   if(!Number.isInteger(iter)||iter<200000||iter>2000000)throw new Error('Invalid vault KDF iterations.');
   const authSaltB64=typeof meta.authSalt==='string'?meta.authSalt:'';
   const encSaltB64=typeof meta.encSalt==='string'?meta.encSalt:'';
+  if(authSaltB64.length>512||encSaltB64.length>512)throw new Error('Invalid vault salt length.');
   const authSaltRaw=nclexProB64ToBytes(authSaltB64);
   const encSaltRaw=nclexProB64ToBytes(encSaltB64);
-  if(authSaltRaw.length<16||encSaltRaw.length<16)throw new Error('Invalid vault salt length.');
+  if(authSaltRaw.length<16||encSaltRaw.length<16||authSaltRaw.length>256||encSaltRaw.length>256)throw new Error('Invalid vault salt length.');
   if(authSaltRaw.length===encSaltRaw.length&&authSaltRaw.every((v,i)=>v===encSaltRaw[i]))throw new Error('authSalt and encSalt must be distinct.');
 
   const enc=new TextEncoder();
   const concat=(a,b)=>{const o=new Uint8Array(a.length+b.length);o.set(a,0);o.set(b,a.length);return o;};
-  const cacheKey=[base,2,authSaltB64,encSaltB64,iter,pass].join('|');
+  const keyHashBuf=await crypto.subtle.digest('SHA-256',enc.encode([base,2,authSaltB64,encSaltB64,iter,pass].join('|')));
+  const cacheKey=Array.from(new Uint8Array(keyHashBuf),b=>b.toString(16).padStart(2,'0')).join('');
   let derived=_nclexProVaultKeyCache.get(cacheKey);
   if(!derived){
     onStatus?.('Deriving AES-256-GCM key (PBKDF2 v2)…');
@@ -19918,6 +20119,7 @@ async function nclexProVaultSession(rawUrl,passphrase,onStatus){
     if(_nclexProVaultKeyCache.size>=4)_nclexProVaultKeyCache.clear();
     _nclexProVaultKeyCache.set(cacheKey,derived);
   }
+  const scrub=m=>nclexProScrubSecret(m,pass,derived.token);
   const decryptRec=async(rec,blobKey)=>{
     if(!rec||!rec.payload)return null;
     if(!blobKey||typeof blobKey!=='string')throw new Error('Missing vault blob key.');
@@ -19927,9 +20129,7 @@ async function nclexProVaultSession(rawUrl,passphrase,onStatus){
     const plainBuf=await crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12),additionalData:aad},derived.aesKey,raw.slice(12));
     const u8=new Uint8Array(plainBuf);
     if(u8.length>=2&&u8[0]===0x1f&&u8[1]===0x8b){
-      if(typeof DecompressionStream==='undefined')throw new Error('Browser does not support gzip decompression required for NCLEX Pro v2 vault.');
-      const ds=new DecompressionStream('gzip');
-      const text=await new Response(new Blob([u8]).stream().pipeThrough(ds)).text();
+      const text=await nclexProBoundedGunzipText(u8,NCLEX_PRO_MAX_GUNZIP_BYTES);
       return JSON.parse(text);
     }
     return JSON.parse(new TextDecoder('utf-8').decode(u8));
@@ -19951,37 +20151,76 @@ async function nclexProVaultSession(rawUrl,passphrase,onStatus){
   return{base,token:derived.token,aesKey:derived.aesKey,scrub,decryptRec,encryptJson};
 }
 
+// v24.0: shared optimistic-concurrency sync engine reusing HTTP 409 current records, evicting cached keys on PUT 401, checking 6 MB ceiling, and scrubbing derived tokens.
+async function _nclexProOptimisticSync({url,passphrase,endpoint,blobKey,onStatus,loadLabel,uploadLabel,mergeAndBuild}){
+  let session=null;
+  const scrub=m=>nclexProScrubSecret(m,passphrase,session&&session.token);
+  try{
+    session=await nclexProVaultSession(url,passphrase,onStatus);
+    let remoteRec=null;
+    for(let attempt=0;attempt<3;attempt++){
+      if(!remoteRec){
+        onStatus?.(attempt===0?loadLabel:'Sync conflict detected — re-merging latest vault state…');
+        const getRes=await nclexProFetch(session.base+endpoint,{headers:{'X-Vault-Token':session.token},cache:'no-store'},session.base);
+        if(getRes.status===401){nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');}
+        if(!getRes.ok)throw new Error('Failed to read '+endpoint+' ('+getRes.status+').');
+        remoteRec=await getRes.json();
+      }else{
+        onStatus?.('Sync conflict detected — re-merging latest vault state…');
+      }
+      const expectedRev=Number.isInteger(remoteRec?.rev)&&remoteRec.rev>=0?remoteRec.rev:0;
+      const existing=await session.decryptRec(remoteRec,blobKey);
+      const built=mergeAndBuild(existing);
+      onStatus?.(uploadLabel);
+      const encPayload=await session.encryptJson(built.merged,blobKey);
+      if(encPayload.length>NCLEX_PRO_MAX_UPLOAD_BYTES){
+        const mb=(encPayload.length/(1024*1024)).toFixed(2);
+        throw new Error('Encrypted upload ('+mb+' MB) exceeds NCLEX Pro\'s 6 MB cloud sync limit. Remove older AI sets or decks in NCLEX Pro to free space.');
+      }
+      const putRes=await nclexProFetch(session.base+endpoint,{
+        method:'PUT',
+        headers:{'Content-Type':'application/json','X-Vault-Token':session.token},
+        body:JSON.stringify({...built.putBody(encPayload),expectedRev,encVer:2}),
+      },session.base);
+      if(putRes.status===401){nclexProClearVaultKeyCache();throw new Error('Upload failed (401 — passphrase rotated or unauthorized).');}
+      if(putRes.status===413)throw new Error('Upload rejected (HTTP 413 — exceeds 6 MB cloud sync limit). Prune old sets/decks in NCLEX Pro and retry.');
+      if(putRes.status===409&&attempt<2){
+        const cBody=await putRes.json().catch(()=>null);
+        remoteRec=(cBody&&cBody.current&&Number.isInteger(Number(cBody.current.rev)))?cBody.current:null;
+        continue;
+      }
+      if(!putRes.ok)throw new Error('Upload failed ('+putRes.status+').');
+      const saved=await putRes.json();
+      return built.summarize(saved);
+    }
+    throw new Error('Upload conflicted repeatedly (409). Please try again.');
+  }catch(e){
+    throw new Error(scrub(e&&e.message?e.message:String(e)));
+  }
+}
+
 async function nclexProSyncToCloud(payload,{url=NCLEX_PRO_DEFAULT_URL,passphrase='',onStatus}={}){
   const sets=Array.isArray(payload.sets)?payload.sets:(payload.set?[payload.set]:[]);
   const items=Array.isArray(payload.items)?payload.items:[];
   if(!items.length)throw new Error('No convertible questions found to sync.');
-  const scrub=m=>nclexProScrubSecret(m,passphrase);
-
-  try{
-    const session=await nclexProVaultSession(url,passphrase,onStatus);
-    const pushedSetIds=new Set(sets.map(s=>s&&s.setId).filter(Boolean));
-    const pushedCaseIds=new Set(items.map(x=>x&&x.csId).filter(Boolean));
-
-    // v22.6: optimistic concurrency (expectedRev + HTTP 409 Conflict merge-retry) and timestamped LWW tombstones.
-    for(let attempt=0;attempt<3;attempt++){
-      onStatus?.(attempt===0?'Loading existing synced AI sets…':'Sync conflict detected — re-merging latest vault state…');
-      const getRes=await nclexProFetch(session.base+'/api/ai-bank',{headers:{'X-Vault-Token':session.token},cache:'no-store'},session.base);
-      if(getRes.status===401){nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');}
-      if(!getRes.ok)throw new Error('Failed to read AI bank ('+getRes.status+').');
-      const remoteRec=await getRes.json();
-      // v23.4: guard expectedRev to non-negative integers and pass endpoint-bound v2 blobKey ('ai_bank:v1') AAD + encVer: 2.
-      const expectedRev=Number.isInteger(remoteRec?.rev)&&remoteRec.rev>=0?remoteRec.rev:0;
-      const existing=(await session.decryptRec(remoteRec,'ai_bank:v1'))||{version:'1.0',sets:[],items:[],deletedSetIds:[],deletedCaseIds:[],deletedSetAt:{},deletedCaseAt:{}};
-
+  const pushedSetIds=new Set(sets.map(s=>s&&s.setId).filter(Boolean));
+  const pushedCaseIds=new Set(items.map(x=>x&&x.csId).filter(Boolean));
+  return _nclexProOptimisticSync({
+    url,passphrase,endpoint:'/api/ai-bank',blobKey:'ai_bank:v1',onStatus,
+    loadLabel:'Loading existing synced AI sets…',
+    uploadLabel:'Encrypting & uploading '+items.length+' question(s)…',
+    mergeAndBuild:(existingRaw)=>{
+      const existing=existingRaw||{version:'1.0',sets:[],items:[],deletedSetIds:[],deletedCaseIds:[],deletedSetAt:{},deletedCaseAt:{}};
       const delSetAt=nclexProNormalizeTombstoneMap(existing.deletedSetAt,existing.deletedSetIds,existing.updatedAt);
       const delCsAt=nclexProNormalizeTombstoneMap(existing.deletedCaseAt,existing.deletedCaseIds,existing.updatedAt);
       for(const sid of pushedSetIds)delete delSetAt[sid];
       for(const cid of pushedCaseIds)delete delCsAt[cid];
       const setTsById=new Map((existing.sets||[]).filter(s=>s&&s.setId).map(s=>[s.setId,s.updatedAt||s.createdAt||existing.updatedAt||'']));
       const isDel=(map,id,ts)=>Boolean(id&&Object.prototype.hasOwnProperty.call(map,id)&&(!ts||map[id]>=ts));
-
       const itemMap=new Map((existing.items||[]).filter(x=>{
         if(!x)return false;
+        // v24.0: prune superseded items belonging to re-pushed setIds (symmetric with nclexProSyncFlashcardsToCloud).
+        if(x.setId&&pushedSetIds.has(x.setId))return false;
         const ts=x.updatedAt||(x.setId?setTsById.get(x.setId):'')||existing.updatedAt||'';
         if(x.setId&&isDel(delSetAt,x.setId,ts))return false;
         if(x.csId&&isDel(delCsAt,x.csId,ts))return false;
@@ -19989,59 +20228,40 @@ async function nclexProSyncToCloud(payload,{url=NCLEX_PRO_DEFAULT_URL,passphrase
       }).map(x=>[x.aiId,x]));
       let added=0;
       for(const it of items){if(!itemMap.has(it.aiId))added++;itemMap.set(it.aiId,it);}
-      const countBySet={};
-      for(const it of itemMap.values())if(it&&it.setId)countBySet[it.setId]=(countBySet[it.setId]||0)+1;
+      const countBySet=Object.create(null);
+      for(const it of itemMap.values())if(it&&!_nclexProBadKey(it.setId))countBySet[it.setId]=(countBySet[it.setId]||0)+1;
       const setMap=new Map((existing.sets||[]).filter(s=>{
-        if(!s||!s.setId)return false;
+        if(!s||_nclexProBadKey(s.setId))return false;
         const sTs=s.updatedAt||s.createdAt||existing.updatedAt||'';
         return !isDel(delSetAt,s.setId,sTs)&&(countBySet[s.setId]||0)>0;
       }).map(s=>[s.setId,{...s,count:countBySet[s.setId]}]));
       const nowIso=new Date().toISOString();
-      for(const s of sets)setMap.set(s.setId,{...s,count:countBySet[s.setId]||s.count||0,updatedAt:s.updatedAt||nowIso});
-      const merged={version:'1.0',updatedAt:nowIso,deletedSetIds:Object.keys(delSetAt),deletedCaseIds:Object.keys(delCsAt),deletedSetAt:delSetAt,deletedCaseAt:delCsAt,sets:[...setMap.values()],items:[...itemMap.values()]};
-
-      onStatus?.('Encrypting & uploading '+items.length+' question(s)…');
-      const encPayload=await session.encryptJson(merged,'ai_bank:v1');
-      const putRes=await nclexProFetch(session.base+'/api/ai-bank',{
-        method:'PUT',
-        headers:{'Content-Type':'application/json','X-Vault-Token':session.token},
-        body:JSON.stringify({payload:encPayload,itemCount:merged.items.length,expectedRev,encVer:2}),
-      },session.base);
-      if(putRes.status===409&&attempt<2)continue;
-      if(!putRes.ok)throw new Error('Upload failed ('+putRes.status+').');
-      const saved=await putRes.json();
-      return{ok:true,syncedCount:items.length,addedCount:added,totalAiCount:merged.items.length,rev:saved.rev};
-    }
-    throw new Error('Upload conflicted repeatedly (409). Please try again.');
-  }catch(e){
-    throw new Error(scrub(e&&e.message?e.message:String(e)));
-  }
+      for(const s of sets)if(s&&!_nclexProBadKey(s.setId)&&(countBySet[s.setId]||0)>0)setMap.set(s.setId,{...s,count:countBySet[s.setId],updatedAt:s.updatedAt||nowIso});
+      const compactItems=nclexProCompactCaseClinicalData([...itemMap.values()]);
+      const merged={version:'1.0',updatedAt:nowIso,deletedSetIds:Object.keys(delSetAt),deletedCaseIds:Object.keys(delCsAt),deletedSetAt:delSetAt,deletedCaseAt:delCsAt,sets:[...setMap.values()],items:compactItems};
+      return{
+        merged,
+        putBody:(encPayload)=>({payload:encPayload,itemCount:merged.items.length}),
+        summarize:(saved)=>({ok:true,syncedCount:items.length,addedCount:added,totalAiCount:merged.items.length,rev:saved.rev}),
+      };
+    },
+  });
 }
 async function nclexProSyncFlashcardsToCloud(payload,{url=NCLEX_PRO_DEFAULT_URL,passphrase='',onStatus}={}){
   const decks=Array.isArray(payload.decks)?payload.decks:(payload.deck?[payload.deck]:[]);
   const cards=Array.isArray(payload.cards)?payload.cards:[];
   if(!cards.length)throw new Error('No kept cloze flashcards found to sync.');
-  const scrub=m=>nclexProScrubSecret(m,passphrase);
-
-  try{
-    const session=await nclexProVaultSession(url,passphrase,onStatus);
-    const pushedDeckIds=new Set(decks.map(d=>d&&d.deckId).filter(Boolean));
-
-    for(let attempt=0;attempt<3;attempt++){
-      onStatus?.(attempt===0?'Loading existing synced flashcard decks…':'Sync conflict detected — re-merging latest vault state…');
-      const getRes=await nclexProFetch(session.base+'/api/ai-flashcards',{headers:{'X-Vault-Token':session.token},cache:'no-store'},session.base);
-      if(getRes.status===401){nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');}
-      if(!getRes.ok)throw new Error('Failed to read AI flashcards ('+getRes.status+').');
-      const remoteRec=await getRes.json();
-      // v23.4: guard expectedRev to non-negative integers and pass endpoint-bound v2 blobKey ('ai_flashcards:v1') AAD + encVer: 2.
-      const expectedRev=Number.isInteger(remoteRec?.rev)&&remoteRec.rev>=0?remoteRec.rev:0;
-      const existing=(await session.decryptRec(remoteRec,'ai_flashcards:v1'))||{version:'1.0',decks:[],cards:[],deletedDeckIds:[],deletedDeckAt:{}};
-
+  const pushedDeckIds=new Set(decks.map(d=>d&&d.deckId).filter(Boolean));
+  return _nclexProOptimisticSync({
+    url,passphrase,endpoint:'/api/ai-flashcards',blobKey:'ai_flashcards:v1',onStatus,
+    loadLabel:'Loading existing synced flashcard decks…',
+    uploadLabel:'Encrypting & uploading '+cards.length+' flashcard(s)…',
+    mergeAndBuild:(existingRaw)=>{
+      const existing=existingRaw||{version:'1.0',decks:[],cards:[],deletedDeckIds:[],deletedDeckAt:{}};
       const delDeckAt=nclexProNormalizeTombstoneMap(existing.deletedDeckAt,existing.deletedDeckIds,existing.updatedAt);
       for(const did of pushedDeckIds)delete delDeckAt[did];
       const deckTsById=new Map((existing.decks||[]).filter(d=>d&&d.deckId).map(d=>[d.deckId,d.updatedAt||d.createdAt||existing.updatedAt||'']));
       const isDel=(id,ts)=>Boolean(id&&Object.prototype.hasOwnProperty.call(delDeckAt,id)&&(!ts||delDeckAt[id]>=ts));
-
       const cardMap=new Map((existing.cards||[]).filter(c=>{
         if(!c)return false;
         if(c.deckId&&pushedDeckIds.has(c.deckId))return false;
@@ -20051,33 +20271,24 @@ async function nclexProSyncFlashcardsToCloud(payload,{url=NCLEX_PRO_DEFAULT_URL,
       }).map(c=>[c.cardId,c]));
       let added=0;
       for(const c of cards){if(!cardMap.has(c.cardId))added++;cardMap.set(c.cardId,c);}
-      const countByDeck={};
-      for(const c of cardMap.values())if(c&&c.deckId)countByDeck[c.deckId]=(countByDeck[c.deckId]||0)+1;
+      const countByDeck=Object.create(null);
+      for(const c of cardMap.values())if(c&&!_nclexProBadKey(c.deckId))countByDeck[c.deckId]=(countByDeck[c.deckId]||0)+1;
+      // v24.0: prune 0-card ghost decks symmetrically with NCLEX Pro normalizeAiFlashcards.
       const deckMap=new Map((existing.decks||[]).filter(d=>{
-        if(!d||!d.deckId)return false;
+        if(!d||_nclexProBadKey(d.deckId))return false;
         const dTs=d.updatedAt||d.createdAt||existing.updatedAt||'';
-        return !isDel(d.deckId,dTs);
-      }).map(d=>{const n=countByDeck[d.deckId]??d.cardCount??d.count??0;return[d.deckId,{...d,cardCount:n,count:n}];}));
+        return !isDel(d.deckId,dTs)&&(countByDeck[d.deckId]||0)>0;
+      }).map(d=>{const n=countByDeck[d.deckId];return[d.deckId,{...d,cardCount:n,count:n}];}));
       const nowIso=new Date().toISOString();
-      for(const d of decks){const n=countByDeck[d.deckId]??d.cardCount??d.count??0;deckMap.set(d.deckId,{...d,cardCount:n,count:n,updatedAt:d.updatedAt||nowIso});}
+      for(const d of decks){const n=countByDeck[d.deckId]||0;if(d&&!_nclexProBadKey(d.deckId)&&n>0)deckMap.set(d.deckId,{...d,cardCount:n,count:n,updatedAt:d.updatedAt||nowIso});}
       const merged={version:'1.0',kind:'flashcards',updatedAt:nowIso,deletedDeckIds:Object.keys(delDeckAt),deletedDeckAt:delDeckAt,decks:[...deckMap.values()],cards:[...cardMap.values()]};
-
-      onStatus?.('Encrypting & uploading '+cards.length+' flashcard(s)…');
-      const encPayload=await session.encryptJson(merged,'ai_flashcards:v1');
-      const putRes=await nclexProFetch(session.base+'/api/ai-flashcards',{
-        method:'PUT',
-        headers:{'Content-Type':'application/json','X-Vault-Token':session.token},
-        body:JSON.stringify({payload:encPayload,cardCount:merged.cards.length,deckCount:merged.decks.length,expectedRev,encVer:2}),
-      },session.base);
-      if(putRes.status===409&&attempt<2)continue;
-      if(!putRes.ok)throw new Error('Flashcard upload failed ('+putRes.status+').');
-      const saved=await putRes.json();
-      return{ok:true,syncedCount:cards.length,addedCount:added,totalCardCount:merged.cards.length,totalDeckCount:merged.decks.length,rev:saved.rev};
-    }
-    throw new Error('Flashcard upload conflicted repeatedly (409). Please try again.');
-  }catch(e){
-    throw new Error(scrub(e&&e.message?e.message:String(e)));
-  }
+      return{
+        merged,
+        putBody:(encPayload)=>({payload:encPayload,cardCount:merged.cards.length,deckCount:merged.decks.length}),
+        summarize:(saved)=>({ok:true,syncedCount:cards.length,addedCount:added,totalCardCount:merged.cards.length,totalDeckCount:merged.decks.length,rev:saved.rev}),
+      };
+    },
+  });
 }
 async function nclexProRunFlashcardUiSync(buildPayload,passphrase,setSyncState,vaultUrl){
   const payload=buildPayload();
@@ -20130,49 +20341,101 @@ function NclexProSyncBanner({state}){
 function NclexProSettingsField({cfg}){
   const h=React.createElement;
   const [urlDraft,setUrlDraft]=React.useState(cfg.nclexProUrl||'');
+  const [passDraft,setPassDraft]=React.useState(cfg.nclexProPass||'');
   const [urlErr,setUrlErr]=React.useState('');
+  const [urlWarn,setUrlWarn]=React.useState('');
+  const passTimerRef=React.useRef(null);
   React.useEffect(()=>{setUrlDraft(cfg.nclexProUrl||'');setUrlErr('');},[cfg.nclexProUrl]);
-  const commitUrl=raw=>{
+  React.useEffect(()=>{setPassDraft(cfg.nclexProPass||'');},[cfg.nclexProPass]);
+  React.useEffect(()=>()=>{if(passTimerRef.current)clearTimeout(passTimerRef.current);},[]);
+  const commitPass=val=>{
+    setPassDraft(val);
+    if(passTimerRef.current)clearTimeout(passTimerRef.current);
+    passTimerRef.current=setTimeout(()=>cfg.setNclexProPass?.(val),250);
+  };
+  const flushPass=val=>{
+    if(passTimerRef.current){clearTimeout(passTimerRef.current);passTimerRef.current=null;}
+    cfg.setNclexProPass?.(val);
+  };
+  const commitUrl=(raw,{confirmChange=false}={})=>{
     setUrlDraft(raw);
     const trimmed=String(raw||'').trim();
-    if(!trimmed){setUrlErr('');cfg.setNclexProUrl?.('');return;}
-    try{const norm=nclexProNormalizeUrl(trimmed);setUrlErr('');cfg.setNclexProUrl?.(norm);}
-    catch(e){setUrlErr(e?.message||'Enter a valid https:// Vault URL.');}
+    if(!trimmed){setUrlErr('');setUrlWarn('');cfg.setNclexProUrl?.('');return;}
+    try{
+      const norm=nclexProNormalizeUrl(trimmed);
+      if(confirmChange&&cfg.nclexProUrl&&cfg.nclexProUrl!==norm&&typeof window!=='undefined'&&typeof window.confirm==='function'){
+        if(!window.confirm('Change NCLEX Pro Vault origin from '+cfg.nclexProUrl+' to '+norm+'? Only confirm if you control the new Worker URL.')){setUrlDraft(cfg.nclexProUrl);return;}
+      }
+      const p=new URL(norm);
+      const isWorkersOrLoopback=p.hostname.endsWith('.workers.dev')||p.hostname==='localhost'||p.hostname==='127.0.0.1'||p.hostname==='[::1]';
+      setUrlWarn(!isWorkersOrLoopback&&typeof location!=='undefined'&&location.protocol==='file:'?'Custom HTTPS domains require hosting Study Suite via the Option C Worker (standalone file CSP permits *.workers.dev and localhost only).':'');
+      setUrlErr('');cfg.setNclexProUrl?.(norm);
+    }catch(e){setUrlWarn('');setUrlErr(e?.message||'Enter a valid https:// Vault URL.');}
   };
   return h('div',{className:'sb-section'},
     h('label',{className:'sb-label',htmlFor:'suite-nclex-url'},'NCLEX Pro Vault Sync'),
     h('div',{className:'sb-field'},
       h('div',{style:{display:'flex',gap:6,alignItems:'center',marginBottom:6}},
-        h('input',{id:'suite-nclex-url','aria-label':'NCLEX Pro Vault URL',type:'url',autoComplete:'off',value:urlDraft,onChange:e=>commitUrl(e.target.value),placeholder:'https://your-nclex-pro.workers.dev',spellCheck:false,style:{flex:1}}),
+        h('input',{id:'suite-nclex-url','aria-label':'NCLEX Pro Vault URL',type:'url',autoComplete:'off',value:urlDraft,onChange:e=>setUrlDraft(e.target.value),onBlur:e=>commitUrl(e.target.value,{confirmChange:true}),placeholder:'https://your-nclex-pro.workers.dev',spellCheck:false,style:{flex:1}}),
         urlDraft&&h('button',{type:'button',className:'btn-secondary','aria-label':'Clear NCLEX Pro Vault URL',style:{padding:'4px 10px',fontSize:12,flexShrink:0},onClick:()=>commitUrl('')},'Clear')
       ),
       urlErr&&h('div',{role:'alert',style:{fontSize:11,color:'var(--accent-red)',marginBottom:6}},'⚠ '+urlErr),
+      urlWarn&&h('div',{role:'status',style:{fontSize:11,color:'var(--accent-warm)',marginBottom:6}},'ⓘ '+urlWarn),
       h('div',{style:{display:'flex',gap:6,alignItems:'center'}},
-        h('input',{id:'suite-nclex-pass','aria-describedby':'suite-nclex-pass-help',autoComplete:'off',type:'password','data-1p-ignore':'true','data-lpignore':'true','data-form-type':'other',value:cfg.nclexProPass||'',onChange:e=>cfg.setNclexProPass?.(e.target.value),placeholder:'NCLEX Pro passphrase…',spellCheck:false,style:{flex:1}}),
-        cfg.nclexProPass&&h('button',{type:'button',className:'btn-secondary','aria-label':'Clear NCLEX Pro passphrase',style:{padding:'4px 10px',fontSize:12,flexShrink:0},onClick:()=>cfg.setNclexProPass?.('')},'Clear')
+        h('input',{id:'suite-nclex-pass','aria-describedby':'suite-nclex-pass-help',autoComplete:'off',type:'password','data-1p-ignore':'true','data-lpignore':'true','data-form-type':'other',value:passDraft,onChange:e=>commitPass(e.target.value),onBlur:e=>flushPass(e.target.value),placeholder:'NCLEX Pro passphrase…',spellCheck:false,style:{flex:1}}),
+        passDraft&&h('button',{type:'button',className:'btn-secondary','aria-label':'Clear NCLEX Pro passphrase',style:{padding:'4px 10px',fontSize:12,flexShrink:0},onClick:()=>{setPassDraft('');flushPass('');}},'Clear')
       ),
-      h('div',{className:'sb-hint',id:'suite-nclex-pass-help'},'Configure your private Cloudflare NCLEX Pro Vault URL (saved locally) and session-only passphrase for E2E-encrypted sync of Anki flashcards, NCLEX worksheets, unfolding Case Studies, and FSRS Weak-Tag Prescription pulls.')
+      h('div',{className:'sb-hint',id:'suite-nclex-pass-help'},'Configure your private Cloudflare NCLEX Pro Vault URL (saved locally) and session-only passphrase for E2E-encrypted sync of Anki flashcards, NCLEX worksheets, unfolding Case Studies, and FSRS-7 Weak-Tag Prescription pulls.')
     )
   );
 }
-// v22.6: Closed-loop NCLEX Pro FSRS-5 Weak-Tag Prescription analyzer, E2E-decrypted cloud pull, and Step 01 prescription bridge.
+// v22.6 + v24.0: Closed-loop NCLEX Pro FSRS-7 dual-trace Weak-Tag Prescription analyzer (with FSRS-5 fallback for legacy records), E2E-decrypted cloud pull, and Step 01 prescription bridge.
 function nclexProStableAiNumericId(aiId){
   let h=2166136261;
   const s=String(aiId||'');
   for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619);}
   return 200000+((h>>>0)%799000000);
 }
-function nclexProFsrsRetrievability(sr,nowMs=Date.now(),extraDays=0){
+const _NCLEX_FSRS7_W=Object.freeze([0.1104,2.2395,3.9221,11.7841,6.1686,0.6457,3.6807,1.9795,0.0,1.3826,0.7024,0.5999,0.8146,0.6398,1.0,1.3207,0.6707,3.8668,0.4416,0.0934,1.8631,0.6162,1.0869,0.1567,0.0801,0.2421,0.9464,0.1433,0.7145,0.0,0.5667,0.3734,0.5333,0.3048]);
+function _nclexProParseLocalDateMs(dateStr){
+  const m=String(dateStr||'').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if(!m)return NaN;
+  return new Date(Number(m[1]),Number(m[2])-1,Number(m[3]),0,0,0,0).getTime();
+}
+function nclexProFsrsRetrievability(sr,nowMs=Date.now(),extraDays=0,fsrsOpt=null){
   if(!sr||typeof sr!=='object')return 0;
-  const S=(typeof sr.stability==='number'&&sr.stability>0)?sr.stability:((typeof sr.interval==='number'&&sr.interval>0)?Math.max(0.5,sr.interval):(sr.reps?1.2:0));
-  if(!S||S<=0)return 0;
+  const sL=(typeof sr.sLong==='number'&&sr.sLong>0)?sr.sLong:((typeof sr.stability==='number'&&sr.stability>0)?sr.stability:((typeof sr.interval==='number'&&sr.interval>0)?Math.max(0.5,sr.interval):(sr.reps?1.2:0)));
+  if(!sL||sL<=0)return 0;
   let elapsed=1;
   if(sr.lastReviewTs){const ts=Date.parse(sr.lastReviewTs);if(Number.isFinite(ts))elapsed=Math.max(0,(nowMs-ts)/86400000);}
-  else if(sr.lastSeen){const ts=Date.parse(sr.lastSeen+'T00:00:00Z');if(Number.isFinite(ts))elapsed=Math.max(0,(nowMs-ts)/86400000);}
+  else if(sr.lastSeen){const ts=_nclexProParseLocalDateMs(sr.lastSeen);if(Number.isFinite(ts))elapsed=Math.max(0,(nowMs-ts)/86400000);}
   else if(sr.updatedAt){const ts=Date.parse(sr.updatedAt);if(Number.isFinite(ts))elapsed=Math.max(0,(nowMs-ts)/86400000);}
-  else if(sr.due&&typeof sr.interval==='number'){const dueMs=Date.parse(sr.due+'T00:00:00Z');if(Number.isFinite(dueMs))elapsed=Math.max(0,sr.interval+(nowMs-dueMs)/86400000);}
+  else if(sr.due&&typeof sr.interval==='number'){const dueMs=_nclexProParseLocalDateMs(sr.due);if(Number.isFinite(dueMs))elapsed=Math.max(0,sr.interval+(nowMs-dueMs)/86400000);}
   const t=Math.max(0,elapsed+Math.max(0,Number(extraDays)||0));
-  return Math.pow(1+(19/81)*(t/S),-0.5);
+  // Match NCLEX Pro FSRS-7 dual-trace retrievability when FSRS-7 fields exist; retain FSRS-5 fallback for legacy v5 records.
+  if(Number(sr.fsrsVer)>=7||(typeof sr.sLong==='number'&&sr.sLong>0&&typeof sr.sShort==='number'&&sr.sShort>0)){
+    const sS=(typeof sr.sShort==='number'&&sr.sShort>0)?sr.sShort:Math.max(0.01,0.8*sL);
+    const D=Math.max(1,Math.min(10,typeof sr.difficulty==='number'&&sr.difficulty>=1?sr.difficulty:5.6));
+    const presets=(fsrsOpt&&fsrsOpt.presets&&typeof fsrsOpt.presets==='object')?fsrsOpt.presets:null;
+    const pid=(sr.presetId&&!_nclexProBadKey(sr.presetId)&&presets&&Object.prototype.hasOwnProperty.call(presets,sr.presetId))?sr.presetId:'general';
+    const p=(presets&&Object.prototype.hasOwnProperty.call(presets,pid))?presets[pid]:null;
+    const lMult=Math.max(0.5,Math.min(2.0,Number(p&&p.stabilityMult)||1.0));
+    const sMult=Math.max(0.5,Math.min(2.0,(p&&Number.isFinite(Number(p.shortMult)))?Number(p.shortMult):lMult));
+    const w23=Math.max(0.05,Math.min(0.40,_NCLEX_FSRS7_W[23]+(Number(p&&p.shortDecayDelta)||0)));
+    const w24=Math.max(0.025,Math.min(0.25,_NCLEX_FSRS7_W[24]+(Number(p&&p.decayDelta)||0)));
+    const w32=Math.max(0.25,Math.min(0.85,_NCLEX_FSRS7_W[32]+(Number(p&&p.diffDecayDelta)||0)));
+    const w25=_NCLEX_FSRS7_W[25],w26=_NCLEX_FSRS7_W[26],w27=_NCLEX_FSRS7_W[27],w28=_NCLEX_FSRS7_W[28],w29=_NCLEX_FSRS7_W[29],w30=_NCLEX_FSRS7_W[30],w31=_NCLEX_FSRS7_W[31],w33=_NCLEX_FSRS7_W[33];
+    const effSL=Math.max(0.01,sL*lMult),effSS=Math.max(0.01,sS*sMult);
+    const shortFac=Math.pow(0.9,-1/w23)-1;
+    const rShort=Math.pow(1+shortFac*(t/effSS),-w23);
+    const longFac=Math.pow(0.9,-1/w24)-1;
+    const rLong=Math.pow(1+longFac*(t/effSL),-w24);
+    const diffScale=Math.pow(D/5.0,w32);
+    const blend=w25*Math.pow(rShort,w26)+w27*Math.pow(rLong,w28)+w29*Math.pow(rShort*rLong,w30);
+    const r=Math.max(0,Math.min(1,w31*rLong+(1-w31)*Math.pow(Math.max(0,Math.min(1,blend)),diffScale*(1+w33*(1-rLong)))));
+    return Number.isFinite(r)?r:0;
+  }
+  return Math.pow(1+(19/81)*(t/sL),-0.5);
 }
 function nclexProIsLeechSr(sr){
   if(!sr||typeof sr!=='object')return false;
@@ -20208,14 +20471,15 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
       weakConditions:Array.isArray(doc.weakConditions)?doc.weakConditions:[],
       weakConcepts:Array.isArray(doc.weakConcepts)?doc.weakConcepts:[],
       weakBuckets:(Array.isArray(doc.weakBuckets)?doc.weakBuckets:[]).map(canonBucket).filter(Boolean),
-      weakTraps:Array.isArray(doc.weakTraps)?doc.weakTraps.map(String).filter(Boolean):[],
+      weakTraps:Array.isArray(doc.weakTraps)?[...new Set(doc.weakTraps.map(nclexProCanonTrapTag).filter(Boolean))]:[],
       weakFactIds:Array.isArray(doc.weakFactIds)?doc.weakFactIds:[],
       // v22.6: preserve scoped {kbKey, factId} objects in leechFactIds instead of coercing them to "[object object]".
       leechFactIds:Array.isArray(doc.leechFactIds)?doc.leechFactIds.filter(Boolean):[],
     };
   }else if(doc.questionHistory||doc.flashcardSr||doc.conditionTotals||Array.isArray(doc.sessions)){
-    // Derive Weak-Tag Prescription deterministically from raw progress:v2 + optional aiBank & aiFlashcards
-    const condAgg=new Map(),concAgg=new Map(),bucketLoss={},trapLoss={},weakFactMap=new Map();
+    // Derive Weak-Tag Prescription deterministically from raw progress:v2 + optional aiBank & aiFlashcards using prototype-safe maps and FSRS-7 dual-trace retrievability.
+    const condAgg=new Map(),concAgg=new Map(),bucketLoss=Object.create(null),trapLoss=Object.create(null),weakFactMap=new Map();
+    const fsrsOpt=doc.fsrsOpt||null;
     const touchCond=(name,r,lapses,leech,bkt,traps)=>{
       const clean=String(name||'').trim();if(!clean)return;
       const k=norm(clean);
@@ -20223,21 +20487,21 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
       const rec=condAgg.get(k);
       rec.seen++;rec.rSum+=r;rec.lapses+=lapses;if(leech)rec.leeches++;
       if(bkt){const prev=rec.buckets.get(bkt)||{seen:0,rSum:0,lapses:0};prev.seen++;prev.rSum+=r;prev.lapses+=lapses;rec.buckets.set(bkt,prev);}
-      for(const tr of (traps||[]))if(tr)rec.traps.add(String(tr));
+      for(const tr of (traps||[])){const ct=nclexProCanonTrapTag(tr);if(ct)rec.traps.add(ct);}
     };
     const cards=(aiFlashcards&&Array.isArray(aiFlashcards.cards))?aiFlashcards.cards:[];
     const cardById=new Map(cards.filter(c=>c&&c.cardId).map(c=>[c.cardId,c]));
     for(const [cid,sr] of Object.entries(doc.flashcardSr||{})){
       if(!sr||!(sr.reps>0||sr.lapses>0))continue;
-      const r=nclexProFsrsRetrievability(sr,nowMs);
+      const r=nclexProFsrsRetrievability(sr,nowMs,0,fsrsOpt);
       const lapses=Number(sr.lapses)||0;
       const leech=nclexProIsLeechSr(sr);
       const c=cardById.get(cid)||(doc.remediation&&doc.remediation.qTargetsFromMissedCards&&doc.remediation.qTargetsFromMissedCards['fc_'+cid])||null;
       const bkt=c?canonBucket(c.plateBucket):'';
       const loss=(1-r)+lapses*0.35;
-      if(bkt&&loss>0.12)bucketLoss[bkt]=(bucketLoss[bkt]||0)+loss;
+      if(bkt&&!_nclexProBadKey(bkt)&&loss>0.12)bucketLoss[bkt]=(bucketLoss[bkt]||0)+loss;
       const cTraps=(c&&Array.isArray(c.trapTags))?c.trapTags:[];
-      for(const tr of cTraps)if(loss>0.12)trapLoss[tr]=(trapLoss[tr]||0)+loss;
+      for(const tr of cTraps){const ct=nclexProCanonTrapTag(tr);if(loss>0.12&&!_nclexProBadKey(ct))trapLoss[ct]=(trapLoss[ct]||0)+loss;}
       for(const kn of ((c&&c.conditionNames)||[]))touchCond(kn,r,lapses,leech,bkt,cTraps);
       for(const cn of ((c&&c.conceptNames)||[])){
         const ck=norm(cn);if(!concAgg.has(ck))concAgg.set(ck,{name:cn,correct:0,total:0});
@@ -20264,7 +20528,7 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
     for(const [qid,h] of Object.entries(doc.questionHistory||{})){
       if(!h||!h.seen)continue;
       const sr=h.sr;
-      const r=sr?nclexProFsrsRetrievability(sr,nowMs):((h.correct||0)/Math.max(1,h.seen));
+      const r=sr?nclexProFsrsRetrievability(sr,nowMs,0,fsrsOpt):((h.correct||0)/Math.max(1,h.seen));
       const misses=Math.max(0,(h.seen||0)-(h.correct||0));
       const lapses=Math.max((sr&&sr.lapses)||0,misses);
       const leech=Boolean((sr&&nclexProIsLeechSr(sr))||lapses>=3);
@@ -20272,9 +20536,9 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
       if(!it)continue;
       const loss=(1-r)+lapses*0.4;
       const bkts=(it.plateBuckets||[]).map(canonBucket).filter(Boolean);
-      for(const b of bkts)if(loss>0.12)bucketLoss[b]=(bucketLoss[b]||0)+loss;
+      for(const b of bkts)if(loss>0.12&&!_nclexProBadKey(b))bucketLoss[b]=(bucketLoss[b]||0)+loss;
       const traps=it.trapRoles||[];
-      for(const tr of traps)if(loss>0.12)trapLoss[tr]=(trapLoss[tr]||0)+loss;
+      for(const tr of traps){const ct=nclexProCanonTrapTag(tr);if(loss>0.12&&!_nclexProBadKey(ct))trapLoss[ct]=(trapLoss[ct]||0)+loss;}
       for(const kn of (it.conditionNames||[]))touchCond(kn,r,lapses,leech,bkts[0]||'',traps);
       if((r<0.85||lapses>0)&&Array.isArray(it.factIds)){
         for(const fid of it.factIds){
@@ -20308,9 +20572,15 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
     }).filter(c=>c.retrievabilityPct<88||c.lapses>0||c.leeches>0).sort((a,b)=>b._score-a._score).slice(0,12).map(({_score,...rest})=>rest);
     const weakConcepts=[...concAgg.values()].filter(c=>c.total>0).map(c=>({name:c.name,accuracyPct:Math.round((c.correct/c.total)*100),total:c.total})).filter(c=>c.accuracyPct<85).sort((a,b)=>a.accuracyPct-b.accuracyPct).slice(0,8);
     const weakFacts=[...weakFactMap.values()].sort((a,b)=>(Number(b.isLeech)-Number(a.isLeech))||(b.lapses-a.lapses)||(a.retrievabilityPct-b.retrievabilityPct)).slice(0,60).map(({r,...rest})=>rest);
-    const activeDecks=(Array.isArray(doc.customDecks)?doc.customDecks:[]).filter(d=>d&&!d.deleted&&d.examDate);
-    const soonest=activeDecks.sort((a,b)=>String(a.examDate).localeCompare(String(b.examDate)))[0]||null;
-    const daysToExam=soonest?Math.round((Date.parse(soonest.examDate+'T00:00:00Z')-nowMs)/86400000):null;
+    // v24.0: pick nearest UPCOMING exam date (daysToExam >= 0) so past exams never produce negative daysToExam.
+    const nowDayMs=new Date(new Date(nowMs).getFullYear(),new Date(nowMs).getMonth(),new Date(nowMs).getDate()).getTime();
+    const upcomingDecks=(Array.isArray(doc.customDecks)?doc.customDecks:[]).filter(d=>{
+      if(!d||d.deleted||!d.examDate)return false;
+      const dMs=_nclexProParseLocalDateMs(d.examDate);
+      return Number.isFinite(dMs)&&Math.round((dMs-nowDayMs)/86400000)>=0;
+    }).sort((a,b)=>String(a.examDate).localeCompare(String(b.examDate)));
+    const soonest=upcomingDecks[0]||null;
+    const daysToExam=soonest?Math.round((_nclexProParseLocalDateMs(soonest.examDate)-nowDayMs)/86400000):null;
     rx={
       scopeName:soonest?soonest.name:'NCLEX Pro Cloud Progress',
       examDate:soonest?soonest.examDate:null,
@@ -20705,11 +20975,18 @@ function genLedgerSubscribe(fn){
   _genLedgerListeners.add(fn);
   return()=>{_genLedgerListeners.delete(fn);};
 }
-function _genLedgerNotify(kbKey){
-  for(const fn of _genLedgerListeners){try{fn(kbKey);}catch{}}
+function _genLedgerNotify(kbKey,rec){
+  for(const fn of _genLedgerListeners){try{fn(kbKey,rec);}catch{}}
 }
 function genLedgerKbKey(kb){
   if(!kb||typeof kb!=='object')return'';
+  // v24.0: O(1) shallow-witness WeakMap hit before calling kbFactView or scanning conditions on render hot paths.
+  const cache=genLedgerKbKey._cache||(genLedgerKbKey._cache=new WeakMap());
+  const rawConds=Array.isArray(kb.conditions)?kb.conditions:[];
+  const r0=rawConds[0],rN=rawConds[rawConds.length-1];
+  const wSig=rawConds.length+':'+(Array.isArray(r0&&r0.facts)?r0.facts.length:0)+':'+(Array.isArray(rN&&rN.facts)?rN.facts.length:0)+':'+(Array.isArray(kb.medications)?kb.medications.length:0)+':'+(Array.isArray(kb.diagnostics)?kb.diagnostics.length:0)+':'+(Array.isArray(kb.scoringTools)?kb.scoringTools.length:0);
+  const fastHit=cache.get(kb);
+  if(fastHit&&fastHit.wSig===wSig&&fastHit.r0===r0&&fastHit.rN===rN)return fastHit.key;
   const view=typeof kbFactView==='function'?kbFactView(kb):kb;
   const conds=Array.isArray(view&&view.conditions)?view.conditions:[];
   let totalFacts=0,lastId='';
@@ -20724,11 +21001,9 @@ function genLedgerKbKey(kb){
   }
   if(!totalFacts)return'';
   const sig=parts.join('|')+'#'+totalFacts;
-  const cache=genLedgerKbKey._cache||(genLedgerKbKey._cache=new WeakMap());
-  const hit=cache.get(kb);
-  if(hit&&hit.sig===sig)return hit.key;
+  if(fastHit&&fastHit.sig===sig){fastHit.wSig=wSig;fastHit.r0=r0;fastHit.rN=rN;return fastHit.key;}
   const key=typeof kbDigest==='function'?kbDigest(sig):('kb:'+totalFacts+':'+parts.length);
-  cache.set(kb,{sig,key});
+  cache.set(kb,{sig,wSig,r0,rN,key});
   return key;
 }
 // v23.2 (#2): canonical topic key shared across persistent ledger, Case Study rotation, and NCLEX batch spacing.
@@ -20777,18 +21052,19 @@ function _genLedgerReadStore(storage){
   }catch{}
   return{schemaVersion:1,byKb};
 }
-function _genLedgerWriteStore(store,kbKey,storage){
+function _genLedgerWriteStore(store,kbKey,storage,rec){
   const st=_genLedgerResolveStorage(storage);
-  if(!st||typeof st.setItem!=='function')return;
-  const entries=Object.entries(store.byKb||{}).filter(([,v])=>v&&((v.nclex&&(v.nclex.factIds.length||v.nclex.topicIds.length))||(v.cases&&(v.cases.factIds.length||v.cases.topicIds.length))));
-  entries.sort((a,b)=>(b[1].updatedAt||0)-(a[1].updatedAt||0));
-  const trimmed=Object.create(null);
-  for(const [k,v] of entries.slice(0,GEN_LEDGER_MAX_KBS))trimmed[k]=v;
-  try{
-    if(!Object.keys(trimmed).length&&typeof st.removeItem==='function')st.removeItem(GEN_LEDGER_STORAGE_KEY);
-    else st.setItem(GEN_LEDGER_STORAGE_KEY,JSON.stringify({schemaVersion:1,byKb:trimmed}));
-  }catch{}
-  _genLedgerNotify(kbKey);
+  if(st&&typeof st.setItem==='function'){
+    const entries=Object.entries(store.byKb||{}).filter(([,v])=>v&&((v.nclex&&(v.nclex.factIds.length||v.nclex.topicIds.length))||(v.cases&&(v.cases.factIds.length||v.cases.topicIds.length))));
+    entries.sort((a,b)=>(b[1].updatedAt||0)-(a[1].updatedAt||0));
+    const trimmed=Object.create(null);
+    for(const [k,v] of entries.slice(0,GEN_LEDGER_MAX_KBS))trimmed[k]=v;
+    try{
+      if(!Object.keys(trimmed).length&&typeof st.removeItem==='function')st.removeItem(GEN_LEDGER_STORAGE_KEY);
+      else st.setItem(GEN_LEDGER_STORAGE_KEY,JSON.stringify({schemaVersion:1,byKb:trimmed}));
+    }catch{}
+  }
+  _genLedgerNotify(kbKey,rec);
 }
 function genLedgerLoad(kb,storage){
   const kbKey=genLedgerKbKey(kb);
@@ -20841,7 +21117,7 @@ function genLedgerRecord(kb,kind,{factIds=[],topicIds=[],stems=[],titles=[],ques
   }
   rec.updatedAt=Date.now();
   store.byKb[kbKey]=rec;
-  _genLedgerWriteStore(store,kbKey,storage);
+  _genLedgerWriteStore(store,kbKey,storage,rec);
   return rec;
 }
 function genLedgerReset(kb,scope='both',storage){
@@ -20854,8 +21130,9 @@ function genLedgerReset(kb,scope='both',storage){
   rec.updatedAt=Date.now();
   if(!rec.nclex.factIds.length&&!rec.nclex.topicIds.length&&!rec.cases.factIds.length&&!rec.cases.topicIds.length)delete store.byKb[kbKey];
   else store.byKb[kbKey]=rec;
-  _genLedgerWriteStore(store,kbKey,storage);
-  return _genLedgerNormalizeRec(store.byKb[kbKey],kbKey);
+  const out=_genLedgerNormalizeRec(store.byKb[kbKey],kbKey);
+  _genLedgerWriteStore(store,kbKey,storage,out);
+  return out;
 }
 function genLedgerExcludeSet(rec,primaryKind,{excludeOwn=true,excludeOther=false}={}){
   const out=new Set();
@@ -21020,11 +21297,19 @@ function GenLedgerControl({idPrefix,primaryKind,ledger,scopeStats,topicStats=nul
 }
 function useGenLedger(kb){
   const [ledger,setLedger]=React.useState(()=>genLedgerLoad(kb));
+  const lastKbRef=React.useRef(kb);
   React.useEffect(()=>{
-    const refresh=()=>setLedger(genLedgerLoad(kb));
-    refresh();
-    const unsub=genLedgerSubscribe(refresh);
-    const onSt=e=>{if(!e||e.key===GEN_LEDGER_STORAGE_KEY||e.key===null)refresh();};
+    const kbKey=genLedgerKbKey(kb);
+    // v24.0: skip redundant initial localStorage parse on mount; only reload when kb changes or a matching subscription/storage event arrives.
+    if(lastKbRef.current!==kb){
+      lastKbRef.current=kb;
+      setLedger(genLedgerLoad(kb));
+    }
+    const unsub=genLedgerSubscribe((changedKey,rec)=>{
+      if(changedKey&&kbKey&&changedKey!==kbKey)return;
+      setLedger(rec&&typeof rec==='object'?rec:genLedgerLoad(kb));
+    });
+    const onSt=e=>{if(!e||e.key===GEN_LEDGER_STORAGE_KEY||e.key===null)setLedger(genLedgerLoad(kb));};
     window.addEventListener('storage',onSt);
     return()=>{unsub();window.removeEventListener('storage',onSt);};
   },[kb]);
@@ -21308,6 +21593,56 @@ function GizmoPreviewDisclose({activePreviewCards}){
       h('div',{style:{fontSize:12,lineHeight:1.5,color:c.back?'var(--text)':'var(--text-dim)',fontStyle:c.back?'normal':'italic'}},c.back||'(empty Back — source Extra was blank)')
     )),
     activePreviewCards.length>GIZMO_PREVIEW_LIMIT&&h('div',{className:'hint'},'Showing first ',GIZMO_PREVIEW_LIMIT,' of ',activePreviewCards.length,' cards in this view. Copy includes every card in the selected mode.')
+  );
+}
+// v24.0: hoisted pure display audit banners to plain script block to preserve <390 KB Babel ceiling.
+function KbPointAuditBanner({pointAudit}){
+  if(!pointAudit)return null;
+  const h=React.createElement;
+  const warn=Boolean(pointAudit.uncoveredPoints.length||pointAudit.flaggedFacts.length||pointAudit.bleedSuspectPoints.length);
+  return h('div',{style:{marginBottom:12,padding:'11px 13px',borderRadius:8,border:'1px solid '+(warn?'var(--warning-border)':'var(--success-border)'),background:warn?'var(--warning-bg)':'var(--success-bg)'}},
+    h('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap'}},
+      h('span',{style:{fontSize:12,fontWeight:600,color:warn?'var(--accent-warm)':'var(--accent-green)'}},
+        (warn?'⚑':'✓')+' Step 6 · Point-to-Fact Audit — '+pointAudit.numberedPoints.length+' atomic Point(s) · '+pointAudit.uncoveredPoints.length+' uncovered (0 facts) · '+pointAudit.flaggedFacts.length+' unmapped/invalid ([NONE]) · max '+pointAudit.maxCount+' fact(s)/Point (median '+pointAudit.medianCount+', 2× cutoff '+pointAudit.bleedCutoff+', '+pointAudit.bleedSuspectPoints.length+' bleed suspect'+(pointAudit.bleedSuspectPoints.length===1?'':'s')+')'
+      )
+    ),
+    pointAudit.uncoveredPoints.length>0&&h('div',{style:{fontSize:12,color:'var(--accent-warm)',marginTop:6,lineHeight:1.5}},
+      h('b',null,'1. Uncovered Points (Fact Count = 0):'),' ',pointAudit.uncoveredPoints.map(p=>`${p.id} (${p.text})`).join(' · '),' — PDF page range may be cut too tight or slide concept is missing from textbook.'
+    ),
+    pointAudit.flaggedFacts.length>0&&h('div',{style:{fontSize:12,color:'var(--accent-warm)',marginTop:6,lineHeight:1.5}},
+      h('b',null,'2. Unmapped / Invalid Facts ('+pointAudit.flaggedFacts.length+'):'),' ',pointAudit.flaggedFacts.slice(0,6).map(f=>`${f.id||'fact'} [${f.flagReason}] (${f.conditionName||''}: "${String(f.text||f.fact||'').slice(0,80)}${String(f.text||f.fact||'').length>80?'…':''}")`).join(' · '),pointAudit.flaggedFacts.length>6?` · +${pointAudit.flaggedFacts.length-6} more`:'',' — honest textbook bleed to delete or a missing Point to add.'
+    ),
+    pointAudit.bleedSuspectPoints.length>0&&h('div',{style:{fontSize:12,color:'var(--accent-warm)',marginTop:6,lineHeight:1.5}},
+      h('b',null,'3. Bleed Suspects (> 2× Median = >'+pointAudit.bleedCutoff+' facts):'),' ',pointAudit.bleedSuspectPoints.map(p=>`${p.id}: ${p.factCount} facts (${p.text})`).join(' · '),' — spot-check these high-count Points for textbook bleed hiding under a valid tag.'
+    ),
+    h('details',{style:{marginTop:7}},
+      h('summary',{style:{fontSize:12,color:'var(--text-dim)',cursor:'pointer'}},'Point-to-Fact Audit Table ('+pointAudit.numberedPoints.length+' Points)'),
+      h('div',{style:{maxHeight:200,overflowY:'auto',background:'var(--bg-deep)',border:'1px solid var(--border)',borderRadius:6,padding:8,marginTop:6}},
+        pointAudit.numberedPoints.map(p=>{
+          const cnt=pointAudit.countsByPoint[p.id]||0;
+          const status=cnt===0?'UNCOVERED (0 facts)':cnt>pointAudit.bleedCutoff?`BLEED SUSPECT (>2× median = ${pointAudit.bleedCutoff})`:'OK';
+          const col=cnt===0?'var(--accent-red)':cnt>pointAudit.bleedCutoff?'var(--accent-warm)':'var(--text-dim)';
+          return h('div',{key:p.id,style:{fontSize:12,fontFamily:'var(--font-mono)',lineHeight:1.6,color:col}},p.id+' · '+cnt+' fact'+(cnt===1?'':'s')+' ['+status+'] — '+p.text);
+        })
+      )
+    )
+  );
+}
+function KbTrapAuditBanner({trapAudit}){
+  if(!trapAudit)return null;
+  const h=React.createElement;
+  const warn=Boolean(trapAudit.gapCount);
+  return h('div',{style:{marginBottom:12,padding:'11px 13px',borderRadius:8,border:'1px solid '+(warn?'var(--warning-border)':'var(--success-border)'),background:warn?'var(--warning-bg)':'var(--success-bg)'}},
+    h('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap'}},
+      h('span',{style:{fontSize:12,fontWeight:600,color:warn?'var(--accent-warm)':'var(--accent-green)'}},
+        (warn?'⚑':'✓')+' Exam Trap Readiness (HESI / ATI / NGN) — '+trapAudit.coveredConditionCount+' of '+trapAudit.conditionCount+' condition(s) with trap facts · '+trapAudit.trapFactCount+' trap-tagged fact(s)'
+      )
+    ),
+    h('div',{style:{fontSize:12,color:'var(--text-dim)',marginTop:4,lineHeight:1.45}},'Advisory only: missing trap slots reflect what the source stated (',h('code',null,'[not stated in source]'),') rather than extraction errors.'),
+    trapAudit.unpairedConditions.length>0&&h('div',{style:{fontSize:12,color:'var(--accent-warm)',marginTop:6,lineHeight:1.5}},h('b',null,'No Twin Tie-Breaker ('+trapAudit.unpairedConditions.length+'):'),' ',trapAudit.unpairedConditions.join(' · ')),
+    trapAudit.missingSlopeConditions.length>0&&h('div',{style:{fontSize:12,color:'var(--accent-warm)',marginTop:5,lineHeight:1.5}},h('b',null,'No Slope Red Flag ('+trapAudit.missingSlopeConditions.length+'):'),' ',trapAudit.missingSlopeConditions.join(' · ')),
+    trapAudit.missingHoldMonitorConditions.length>0&&h('div',{style:{fontSize:12,color:'var(--accent-warm)',marginTop:5,lineHeight:1.5}},h('b',null,'No Hold & Monitor ('+trapAudit.missingHoldMonitorConditions.length+'):'),' ',trapAudit.missingHoldMonitorConditions.join(' · ')),
+    trapAudit.missingNeverClickConditions.length>0&&h('div',{style:{fontSize:12,color:'var(--accent-warm)',marginTop:5,lineHeight:1.5}},h('b',null,'No Never-Click Trap ('+trapAudit.missingNeverClickConditions.length+'):'),' ',trapAudit.missingNeverClickConditions.join(' · '))
   );
 }
 </script>
@@ -21632,11 +21967,7 @@ function KnowledgeBaseBuilder(){
   const {inspectPdfForSlice,autoSelectTocMatches,addTocFeatureNodes,applyTocSliceToStep1}=kbCreateTocHandlers({tocAbortRef,setTocOpen,setTocFile,setTocBusy,setTocErr,setTocShowPanel,setTocNotice,kbConcepts,kbPoints,kbOutcomes,tocQuery,setTocQuery,setTocReport,setTocSelectedIds,setTocExpandedIds,setTocFilterMatched,tocReport,noteTocStatus,tocFile,tocSelection,setFiles,setSourcePageRanges,setSourceRoles});
   // A Knowledge Base restored from persistence never ran through build()/importJSON(), so
   // nothing was selected and the detail pane sat on "Select a condition." after every reload.
-  // Select the first condition whenever the current selection is absent from the loaded KB.
-  useEffect(()=>{
-    const conds=kbFactView(K.knowledgeBase).conditions; // v18.4: medication, diagnostic and scoring-tool entries are selectable too
-    if(conds.length&&!conds.some(c=>c.id===selected))setSelected(conds[0].id);
-  },[K.knowledgeBase,selected]);
+  // v24.0: moved below memoized `view` to reuse view.conditions without a redundant kbFactView call.
   // v15.12: flashcard photos join PDFs and decks as a source type. They take a different
   // path — transcription first, then the same extractor — so they are filtered apart below
   // rather than handed to kbBuildSourceChunks, which would throw on them.
@@ -21718,6 +22049,11 @@ function KnowledgeBaseBuilder(){
   // entries are listed after the conditions.
   // v21.10 (Phase 4): defer full-KB Markdown serialization until export click instead of running renderKBMarkdown on every KB change.
   const kb=K.knowledgeBase,view=useMemo(()=>kbFactView(kb),[kb]),validation=useMemo(()=>validateLatteKnowledgeBase(view),[view]),facts=view.conditions.reduce((n,c)=>n+(c.facts||[]).length,0),sel=view.conditions.find(c=>c.id===selected),entries=view.conditions.length-(kb.conditions||[]).length;
+  // v24.0: reuse memoized view.conditions when auto-selecting the first condition after load/replacement.
+  useEffect(()=>{
+    const conds=view.conditions;
+    if(conds.length&&!conds.some(c=>c.id===selected))setSelected(conds[0].id);
+  },[view,selected]);
   // v19.0: Step 6 deterministic Point-to-Fact Audit across active numberedPoints (0-fact uncovered points, [NONE]/invalid IDs, >2x median bleed suspects).
   const pointAudit=useMemo(()=>{
     if(typeof auditKbFacts!=='function'||!(view.conditions||[]).length)return null;
@@ -22121,33 +22457,7 @@ function KnowledgeBaseBuilder(){
           </div>}
         </div>}
       </div>}
-      {pointAudit&&<div style={{marginBottom:12,padding:'11px 13px',borderRadius:8,border:'1px solid '+((pointAudit.uncoveredPoints.length||pointAudit.flaggedFacts.length||pointAudit.bleedSuspectPoints.length)?'var(--warning-border)':'var(--success-border)'),background:(pointAudit.uncoveredPoints.length||pointAudit.flaggedFacts.length||pointAudit.bleedSuspectPoints.length)?'var(--warning-bg)':'var(--success-bg)'}}>
-        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap'}}>
-          <span style={{fontSize:12,fontWeight:600,color:(pointAudit.uncoveredPoints.length||pointAudit.flaggedFacts.length||pointAudit.bleedSuspectPoints.length)?'var(--accent-warm)':'var(--accent-green)'}}>
-            {(pointAudit.uncoveredPoints.length||pointAudit.flaggedFacts.length||pointAudit.bleedSuspectPoints.length)?'⚑':'✓'} Step 6 · Point-to-Fact Audit — {pointAudit.numberedPoints.length} atomic Point(s) · {pointAudit.uncoveredPoints.length} uncovered (0 facts) · {pointAudit.flaggedFacts.length} unmapped/invalid ([NONE]) · max {pointAudit.maxCount} fact(s)/Point (median {pointAudit.medianCount}, 2× cutoff {pointAudit.bleedCutoff}, {pointAudit.bleedSuspectPoints.length} bleed suspect{pointAudit.bleedSuspectPoints.length===1?'':'s'})
-          </span>
-        </div>
-        {pointAudit.uncoveredPoints.length>0&&<div style={{fontSize:12,color:'var(--accent-warm)',marginTop:6,lineHeight:1.5}}>
-          <b>1. Uncovered Points (Fact Count = 0):</b> {pointAudit.uncoveredPoints.map(p=>`${p.id} (${p.text})`).join(' · ')} — PDF page range may be cut too tight or slide concept is missing from textbook.
-        </div>}
-        {pointAudit.flaggedFacts.length>0&&<div style={{fontSize:12,color:'var(--accent-warm)',marginTop:6,lineHeight:1.5}}>
-          <b>2. Unmapped / Invalid Facts ({pointAudit.flaggedFacts.length}):</b> {pointAudit.flaggedFacts.slice(0,6).map(f=>`${f.id||'fact'} [${f.flagReason}] (${f.conditionName||''}: "${String(f.text||f.fact||'').slice(0,80)}${String(f.text||f.fact||'').length>80?'…':''}")`).join(' · ')}{pointAudit.flaggedFacts.length>6?` · +${pointAudit.flaggedFacts.length-6} more`:''} — honest textbook bleed to delete or a missing Point to add.
-        </div>}
-        {pointAudit.bleedSuspectPoints.length>0&&<div style={{fontSize:12,color:'var(--accent-warm)',marginTop:6,lineHeight:1.5}}>
-          <b>3. Bleed Suspects (&gt; 2× Median = &gt;{pointAudit.bleedCutoff} facts):</b> {pointAudit.bleedSuspectPoints.map(p=>`${p.id}: ${p.factCount} facts (${p.text})`).join(' · ')} — spot-check these high-count Points for textbook bleed hiding under a valid tag.
-        </div>}
-        <details style={{marginTop:7}}>
-          <summary style={{fontSize:12,color:'var(--text-dim)',cursor:'pointer'}}>Point-to-Fact Audit Table ({pointAudit.numberedPoints.length} Points)</summary>
-          <div style={{maxHeight:200,overflowY:'auto',background:'var(--bg-deep)',border:'1px solid var(--border)',borderRadius:6,padding:8,marginTop:6}}>
-            {pointAudit.numberedPoints.map(p=>{
-              const cnt=pointAudit.countsByPoint[p.id]||0;
-              const status=cnt===0?'UNCOVERED (0 facts)':cnt>pointAudit.bleedCutoff?`BLEED SUSPECT (>2× median = ${pointAudit.bleedCutoff})`:'OK';
-              const col=cnt===0?'var(--accent-red)':cnt>pointAudit.bleedCutoff?'var(--accent-warm)':'var(--text-dim)';
-              return <div key={p.id} style={{fontSize:12,fontFamily:'var(--font-mono)',lineHeight:1.6,color:col}}>{p.id} · {cnt} fact{cnt===1?'':'s'} [{status}] — {p.text}</div>;
-            })}
-          </div>
-        </details>
-      </div>}
+      <KbPointAuditBanner pointAudit={pointAudit}/>
       {conceptAudit&&<div style={{marginBottom:12,padding:'11px 13px',borderRadius:8,border:'1px solid '+(conceptAudit.issueCount?'var(--warning-border)':'var(--success-border)'),background:conceptAudit.issueCount?'var(--warning-bg)':'var(--success-bg)'}}>
         <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap'}}>
           <span style={{fontSize:12,fontWeight:600,color:conceptAudit.issueCount?'var(--accent-warm)':'var(--accent-green)'}}>
@@ -22205,26 +22515,7 @@ function KnowledgeBaseBuilder(){
           <b>Unlinked Medications/Tests/Tools ({conceptAudit.unlinkedEntities.length}):</b> {conceptAudit.unlinkedEntities.slice(0,6).join(', ')}{conceptAudit.unlinkedEntities.length>6?` (+${conceptAudit.unlinkedEntities.length-6} more)`:''} — shared across multiple concepts or no single concept match.
         </div>}
       </div>}
-      {trapAudit&&<div style={{marginBottom:12,padding:'11px 13px',borderRadius:8,border:'1px solid '+(trapAudit.gapCount?'var(--warning-border)':'var(--success-border)'),background:trapAudit.gapCount?'var(--warning-bg)':'var(--success-bg)'}}>
-        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap'}}>
-          <span style={{fontSize:12,fontWeight:600,color:trapAudit.gapCount?'var(--accent-warm)':'var(--accent-green)'}}>
-            {trapAudit.gapCount?'⚑':'✓'} Exam Trap Readiness (HESI / ATI / NGN) — {trapAudit.coveredConditionCount} of {trapAudit.conditionCount} condition(s) with trap facts · {trapAudit.trapFactCount} trap-tagged fact(s)
-          </span>
-        </div>
-        <div style={{fontSize:12,color:'var(--text-dim)',marginTop:4,lineHeight:1.45}}>Advisory only: missing trap slots reflect what the source stated (<code>[not stated in source]</code>) rather than extraction errors.</div>
-        {trapAudit.unpairedConditions.length>0&&<div style={{fontSize:12,color:'var(--accent-warm)',marginTop:6,lineHeight:1.5}}>
-          <b>No Twin Tie-Breaker ({trapAudit.unpairedConditions.length}):</b> {trapAudit.unpairedConditions.join(' · ')}
-        </div>}
-        {trapAudit.missingSlopeConditions.length>0&&<div style={{fontSize:12,color:'var(--accent-warm)',marginTop:5,lineHeight:1.5}}>
-          <b>No Slope Red Flag ({trapAudit.missingSlopeConditions.length}):</b> {trapAudit.missingSlopeConditions.join(' · ')}
-        </div>}
-        {trapAudit.missingHoldMonitorConditions.length>0&&<div style={{fontSize:12,color:'var(--accent-warm)',marginTop:5,lineHeight:1.5}}>
-          <b>No Hold &amp; Monitor ({trapAudit.missingHoldMonitorConditions.length}):</b> {trapAudit.missingHoldMonitorConditions.join(' · ')}
-        </div>}
-        {trapAudit.missingNeverClickConditions.length>0&&<div style={{fontSize:12,color:'var(--accent-warm)',marginTop:5,lineHeight:1.5}}>
-          <b>No Never-Click Trap ({trapAudit.missingNeverClickConditions.length}):</b> {trapAudit.missingNeverClickConditions.join(' · ')}
-        </div>}
-      </div>}
+      <KbTrapAuditBanner trapAudit={trapAudit}/>
       <ResultsHead title="Reusable P-LATE Knowledge Base" count={<>{kb.conditions.length} conditions{entries?' · '+entries+' medication, diagnostic and tool entries':''} · {facts} facts</>}>
         <div className="segmented-control" role="group" aria-label="Knowledge Base view">
           <button aria-pressed={kbView==='study'} onClick={()=>setKbView('study')}>Study view</button>
@@ -22244,7 +22535,9 @@ function PriorityAnalyzer(){
   const [kbTiers,setKbTiers]=useState([1,2,3]);
   const [kbConditionFilter,setKbConditionFilter]=useState('');
   const [paIncludeBridge,setPaIncludeBridge]=useState(false);
-  const paHasBridge=useMemo(()=>Boolean(K.knowledgeBase.metadata?.plateBridge)||kbFactView(K.knowledgeBase).conditions.some(c=>(c.facts||[]).some(f=>f&&f.clinicalLayer==='bridge')),[K.knowledgeBase]);
+  const paFactView=useMemo(()=>kbFactView(K.knowledgeBase),[K.knowledgeBase]);
+  const paReadyFacts=useMemo(()=>kbUsableFactCount(paFactView),[paFactView]);
+  const paHasBridge=useMemo(()=>Boolean(K.knowledgeBase.metadata?.plateBridge)||paFactView.conditions.some(c=>(c.facts||[]).some(f=>f&&f.clinicalLayer==='bridge')),[K.knowledgeBase,paFactView]);
   const [context,setContext]=useState('');
   const [chunkSize,setChunkSize]=useState(12000);
   const [overlapSize,setOverlapSize]=useState(1500);
@@ -22293,7 +22586,7 @@ function PriorityAnalyzer(){
     resultsLabel="Priority analysis results"
     setup={<>
       <Step n="01" title="Knowledge Base scope" note={(K.knowledgeBase.conditions||[]).length?(K.knowledgeBase.conditions||[]).length+' conditions':'empty'}>
-            <div style={{fontSize:12,color:(K.knowledgeBase.conditions||[]).length?'var(--accent-green)':'var(--accent-warm)',marginBottom:9}}>{(K.knowledgeBase.conditions||[]).length?`${K.knowledgeBase.conditions.length} conditions · ${kbUsableFactCount(kbFactView(K.knowledgeBase))} facts ready`:'Build the Knowledge Base first.'}</div>
+            <div style={{fontSize:12,color:(K.knowledgeBase.conditions||[]).length?'var(--accent-green)':'var(--accent-warm)',marginBottom:9}}>{(K.knowledgeBase.conditions||[]).length?`${K.knowledgeBase.conditions.length} conditions · ${paReadyFacts} facts ready`:'Build the Knowledge Base first.'}</div>
             <label htmlFor="priority-condition" className="sb-label">Condition filter <span className="badge-opt">optional</span></label><input id="priority-condition" type="text" value={kbConditionFilter} onChange={e=>setKbConditionFilter(e.target.value)} placeholder="Optional condition filter"/>
             <div style={{display:'flex',gap:5,marginTop:8}}>{[1,2,3].map(t=><button key={t} aria-pressed={kbTiers.includes(t)} className={`tier-btn t${t} ${kbTiers.includes(t)?'active':''}`} onClick={()=>setKbTiers(p=>p.includes(t)?(p.length>1?p.filter(x=>x!==t):p):[...p,t].sort())}><b>T{t}</b></button>)}</div>
             {paHasBridge&&<label style={{display:'flex',alignItems:'center',gap:6,fontSize:12,color:'var(--text)',cursor:'pointer',marginTop:8}}><input id="priority-include-bridge" type="checkbox" checked={paIncludeBridge} onChange={e=>setPaIncludeBridge(e.target.checked)} style={{accentColor:'var(--accent)'}}/><span>Include NP Bridge facts <span className="badge-opt">off = RN Core only</span></span></label>}
@@ -22421,7 +22714,8 @@ function AnkiGenerator(){
   const [auditFamily,setAuditFamily]=useState('hydrogen'),[auditLevel,setAuditLevel]=useState('medium');
   const [savingEvidence,setSavingEvidence]=useState(false),[evidenceError,setEvidenceError]=useState('');
   const auditModel=auditFamily==='neon'?cfg.neonModel:cfg.hydrogenModel;
-  const effAuditLevel=(typeof geminiIsArgon==='function'?geminiIsArgon(auditModel):/argon/i.test(String(auditModel||'')))&&auditLevel==='xhigh'?'high':auditLevel;
+  const auditNoXhigh=(typeof geminiIsArgon==='function'?geminiIsArgon(auditModel):/argon/i.test(String(auditModel||'')))||(typeof geminiIsCarbon==='function'&&geminiIsCarbon(auditModel));
+  const effAuditLevel=auditNoXhigh&&auditLevel==='xhigh'?'high':auditLevel;
   const auditRun=useRef(null),auditInputs=useRef(null);
   const [batch,setBatch]=useState(null);
   const [interruptedRun,setInterruptedRun]=useState(null);
@@ -22474,7 +22768,16 @@ function AnkiGenerator(){
     for(const group of collisionGroups)for(const id of new Set(group.members.map(m=>m.noteId)))map.get(id).push(group);
     return map;
   },[cards,collisionGroups]);
-  const actionableCollisions=useMemo(()=>ankiCollisionGroups(coverage.kept),[coverage.kept]);
+  // v24.0: derive actionableCollisions by filtering collisionGroups to kept noteIds instead of running a second full cloze parse scan.
+  const actionableCollisions=useMemo(()=>{
+    const keptIds=new Set((coverage.kept||[]).map(c=>c.id));
+    const out=[];
+    for(const g of collisionGroups){
+      const members=g.members.filter(m=>keptIds.has(m.noteId));
+      if(members.length>1)out.push({front:g.front,members,kind:new Set(members.map(m=>JSON.stringify(m.answers))).size>1?'different-answer':'same-answer'});
+    }
+    return out;
+  },[collisionGroups,coverage.kept]);
   // v16.7: manual repairs may create exact duplicates; merging remains an explicit choice and preserves different Keep states.
   const exactDuplicateCount=useMemo(()=>ankiExactDuplicateCount(cards),[cards]);
   const mergeExactDuplicates=()=>{if(!current||busy||auditBusy||(K.isCurrentSource&&!K.isCurrentSource(batch.sourceKB)))return;setCards(rows=>ankiDedupeCards(rows));};
@@ -22549,7 +22852,7 @@ function AnkiGenerator(){
       const groups=ankiAuditGroups(cards,batch,tierFilter,4);
       // v16.3: capture exact request text now so a resume cannot silently rebuild another prompt.
       const prompts=groups.map(group=>({groupId:group.id,text:ankiBuildSourceAuditPrompt(group)}));
-      const clampedLevel=(typeof geminiIsArgon==='function'?geminiIsArgon(auditModel):/argon/i.test(String(auditModel||'')))&&auditLevel==='xhigh'?'high':auditLevel;
+      const clampedLevel=((typeof geminiIsArgon==='function'?geminiIsArgon(auditModel):/argon/i.test(String(auditModel||'')))||(typeof geminiIsCarbon==='function'?geminiIsCarbon(auditModel):/carbon/i.test(String(auditModel||''))))&&auditLevel==='xhigh'?'high':auditLevel;
       setSourceAudit({cards,batch,tier:tierFilter,model:auditModel,thinkingLevel:clampedLevel,groups,prompts,status:'prepared',preparedAt:new Date().toISOString(),builderSource:[ankiBuildSourceAuditPrompt,ankiBuildSourceAuditPromptV4,ankiAuditPacket,ankiAuditSourceTokens].map(fn=>fn.toString()).join('\n'),results:[],responses:[],failures:[],failureHistory:[],sessions:[],message:''});
     }catch(e){setSourceAudit({cards,batch,tier:tierFilter,status:'failed',groups:[],results:[],responses:[],failures:[],failureHistory:[],sessions:[],message:redactApiSecrets(e?.message||e,cfg.apiKey)});}
   };
@@ -22640,6 +22943,14 @@ function AnkiGenerator(){
   const trapAuditCount=useMemo(()=>selected.kept.filter(c=>ankiCardTrapAudit(c,batch,current)).length,[selected.kept,batch,current]);
   const liveLint=useMemo(()=>cards.filter(c=>c.lint&&c.lint.length).length,[cards]);
   const liveAbbrev=useMemo(()=>cards.filter(c=>c.abbrev&&c.abbrev.length).length,[cards]);
+  // v24.0: memoize live scope exclusion counts instead of running ankiFilterFactView + kbUsableFactCount inline on every render.
+  const ankiScopeStats=useMemo(()=>{
+    const totC=(kbView.conditions||[]).length,totF=kbUsableFactCount(kbView);
+    const hasFlt=Boolean(ankiConditionFilter.trim()||ankiScopeMode!=='all');
+    const subV=hasFlt&&totC?ankiFilterFactView(kbView,ankiConditionFilter,ankiScopeMode):null;
+    const keptC=subV?(subV.conditions||[]).length:totC,keptF=subV?kbUsableFactCount(subV):totF;
+    return{totC,totF,hasFlt,keptC,keptF,dropC:Math.max(0,totC-keptC),isPartial:!['all','rn-only'].includes(ankiScopeMode)};
+  },[kbView,ankiConditionFilter,ankiScopeMode]);
 
   // v17.0: configuration, generation status, coverage, review filters, the editable notes and
   // export all shared one column, and the export control sat halfway down it. Source and focus
@@ -22651,19 +22962,14 @@ function AnkiGenerator(){
     resultsLabel="Generated Anki notes"
     setup={<>
       <Step n="01" title="Source" note={(K.knowledgeBase.conditions||[]).length?(K.knowledgeBase.conditions||[]).length+' conditions'+(ankiConditionFilter.trim()||ankiScopeMode!=='all'?' · filtered':''):'empty'}>
-        {(K.knowledgeBase.conditions||[]).length?<><div style={{fontSize:13,fontWeight:700,color:'var(--text-bright)'}}>Shared Knowledge Base ready</div><div style={{fontSize:12,color:'var(--text-dim)',marginTop:4}}>{K.knowledgeBase.conditions.length} conditions · {kbUsableFactCount(kbView)} source-grounded facts · schema {K.knowledgeBase.metadata?.schemaVersion||'1.0'}</div><div style={{fontSize:12,color:'var(--accent)',marginTop:7}}>The Anki prompt formats these facts into cards without re-extracting source files.</div>
+        {(K.knowledgeBase.conditions||[]).length?<><div style={{fontSize:13,fontWeight:700,color:'var(--text-bright)'}}>Shared Knowledge Base ready</div><div style={{fontSize:12,color:'var(--text-dim)',marginTop:4}}>{K.knowledgeBase.conditions.length} conditions · {ankiScopeStats.totF} source-grounded facts · schema {K.knowledgeBase.metadata?.schemaVersion||'1.0'}</div><div style={{fontSize:12,color:'var(--accent)',marginTop:7}}>The Anki prompt formats these facts into cards without re-extracting source files.</div>
         <div className="field-block" style={{marginTop:10,marginBottom:8}}>
           <label htmlFor="anki-condition-filter" style={{fontSize:12}}>Concept / condition filter <span className="badge-opt">optional</span></label>
           <input id="anki-condition-filter" type="text" value={ankiConditionFilter} onChange={e=>setAnkiConditionFilter(e.target.value)} placeholder="e.g. Perfusion or heart failure — blank uses all"/>
           {kbConceptNames.length>0&&<div style={{display:'flex',gap:5,flexWrap:'wrap',marginTop:6,alignItems:'center'}}><span style={{fontSize:11,color:'var(--text-dim)'}}>Concepts:</span>{kbConceptNames.map(cn=>{const active=ankiConditionFilter.trim().toLowerCase()===cn.toLowerCase();return <button key={cn} type="button" className="btn-secondary" aria-pressed={active} style={{padding:'2px 8px',fontSize:11,borderColor:active?'var(--accent)':undefined,color:active?'var(--accent)':undefined}} onClick={()=>setAnkiConditionFilter(active?'':cn)}>{cn}</button>;})}</div>}
         </div>
         {(kbConceptNames.length>0||kbHasTraps||kbHasBridge||ankiScopeMode!=='all')&&(()=>{
-          // v21.5: surface live condition/fact exclusion counts whenever a partial scope or text filter is active so non-trap concepts are never silently starved.
-          const fullV=kbView,totC=(fullV.conditions||[]).length,totF=kbUsableFactCount(fullV);
-          const hasFlt=Boolean(ankiConditionFilter.trim()||ankiScopeMode!=='all');
-          const subV=hasFlt&&totC?ankiFilterFactView(fullV,ankiConditionFilter,ankiScopeMode):null;
-          const keptC=subV?(subV.conditions||[]).length:totC,keptF=subV?kbUsableFactCount(subV):totF;
-          const dropC=Math.max(0,totC-keptC),isPartial=!['all','rn-only'].includes(ankiScopeMode);
+          const {totC,totF,hasFlt,keptC,keptF,dropC,isPartial}=ankiScopeStats;
           return <div className="field-block" style={{marginBottom:0}}>
           <label htmlFor="anki-scope-mode" style={{fontSize:12}}>Concept / trap / layer scope <span className="badge-opt">P-LATE + Bridge</span></label>
           <select id="anki-scope-mode" value={ankiScopeMode} onChange={e=>setAnkiScopeMode(e.target.value)}>
@@ -22742,7 +23048,7 @@ function AnkiGenerator(){
             </label>
             <span>Export options apply to .txt (and Preview Trap Audit); editable Extra/Tags stay unchanged.</span>
       </div>
-      {batch?.outcome&&<p role="status" style={{color:batch.outcome.level==='ok'?'var(--accent-green)':'var(--accent-warm)'}}>{batch.outcome.label}{batch.truncated?' · response truncated':''}{batch.chunkIssues?.length?' · '+batch.chunkIssues.length+' chunk(s) returned no note records':''}. Original responses remain in batch diagnostics.</p>}
+      {batch?.outcome&&<p role="status" style={{color:batch.outcome.level==='ok'?'var(--accent-green)':'var(--accent-warm)'}}>{batch.outcome.label}{batch.truncated?' · response truncated':''}{batch.chunkIssues?.length?' · '+batch.chunkIssues.length+' chunk(s) failed or returned no note records':''}. Original responses remain in batch diagnostics.</p>}
       {batch&&!current&&<p role="alert" style={{color:'var(--accent-warm)'}}>These notes belong to an earlier Knowledge Base. Generate a new batch to restore source links, coverage, and export.</p>}
         {current&&<div style={{marginBottom:12,padding:'10px 12px',borderRadius:8,border:'1px solid '+(coverage.uncovered.length?'var(--error-border)':'var(--success-border)'),background:coverage.uncovered.length?'var(--error-bg)':'var(--success-bg)'}}>
           <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap'}}>
@@ -22788,7 +23094,7 @@ function AnkiGenerator(){
           <p>Checks source meaning, missing recall targets, duplicate targets and priority loss. Uses the captured fact text and all note tiers, with Tier {tierFilter==='all'?'1–3':tierFilter} selected for export. Findings are suggestions, not clinical validation. This checks against the captured KB, so a mistake already in that KB can survive the check; compare questionable facts with the original source.</p>
           {/* v16.2: preparation and a completed AI check must not share an ambiguous download label. */}
           <p>Prepare a review packet locally, then run the check explicitly. The checker accounts for source words as targets or context, then compares complete note claims. Valid records survive an incomplete check; unresolved records remain available for review and retry.</p>
-          <div style={{display:'flex',gap:8,flexWrap:'wrap',marginBottom:8}}><label>Checker model <select aria-label="Source checker model" value={auditFamily} disabled={auditBusy} onChange={e=>{const fam=e.target.value;setAuditFamily(fam);if(geminiIsArgon(fam==='neon'?cfg.neonModel:cfg.hydrogenModel)&&auditLevel==='xhigh')setAuditLevel('high');}}><option value="hydrogen">Hydrogen</option><option value="neon">Neon</option></select></label><label>Checker thinking <select aria-label="Source checker thinking" value={effAuditLevel} disabled={auditBusy} onChange={e=>setAuditLevel(e.target.value)}>{(geminiIsArgon(auditModel)?['low','medium','high']:['low','medium','high','xhigh']).map(level=><option key={level} value={level}>{level}</option>)}</select></label></div>
+          <div style={{display:'flex',gap:8,flexWrap:'wrap',marginBottom:8}}><label>Checker model <select aria-label="Source checker model" value={auditFamily} disabled={auditBusy} onChange={e=>{const fam=e.target.value;setAuditFamily(fam);const mId=fam==='neon'?cfg.neonModel:cfg.hydrogenModel;if((geminiIsArgon(mId)||(typeof geminiIsCarbon==='function'&&geminiIsCarbon(mId)))&&auditLevel==='xhigh')setAuditLevel('high');}}><option value="hydrogen">Hydrogen</option><option value="neon">Neon</option></select></label><label>Checker thinking <select aria-label="Source checker thinking" value={effAuditLevel} disabled={auditBusy} onChange={e=>setAuditLevel(e.target.value)}>{(auditNoXhigh?['low','medium','high']:['low','medium','high','xhigh']).map(level=><option key={level} value={level}>{level}</option>)}</select></label></div>
           <button className="btn-secondary" onClick={prepareSourceAudit} disabled={!current||busy||auditBusy}>Prepare review packet — no AI check yet</button>
           {sourceAudit&&<div>
             <p role="status">{ankiSourceAuditLabel(sourceAudit,ankiSourceAuditCurrent(sourceAudit,auditInputsValue))}{!ankiSourceAuditCurrent(sourceAudit,auditInputsValue)&&' · outdated for the current notes or source'}</p>
@@ -23072,10 +23378,11 @@ function NCLEXToAnki(){
   const [reviewOnly,setReviewOnly]=useState(false);
   const cacheRef=useRef(i2aEmptyCache());
   const [cacheCount,setCacheCount]=useState(0);
-  const abortRef=useRef(null),fileRef=useRef(null),imgRef=useRef(null),cacheFileRef=useRef(null);
+  // v24.0: separate AbortController refs for export text/PDF vs Gemini image reads so concurrent or switched modes cannot clobber each other's cancel handle.
+  const exportAbortRef=useRef(null),imagesAbortRef=useRef(null),fileRef=useRef(null),imgRef=useRef(null),cacheFileRef=useRef(null);
   // v18.0 (review L22): an image run kept calling Gemini after the tab unmounted (a ToolBoundary reset remounts it).
-  // Unmounting now aborts it.
-  useEffect(()=>()=>{abortRef.current?.abort();abortRef.current=null;},[]);
+  // Unmounting now aborts both export and image controllers.
+  useEffect(()=>()=>{exportAbortRef.current?.abort();exportAbortRef.current=null;imagesAbortRef.current?.abort();imagesAbortRef.current=null;},[]);
   const meta=N2A_MODES.find(m=>m.id===mode),deck=decks[mode].trim()||meta.deck,rawResult=results[mode];
   const files=mode==='images'?images:textFiles[mode];
   const extraTags=tagText.split(/\s+/).filter(Boolean);
@@ -23103,8 +23410,8 @@ function NCLEXToAnki(){
   const clearFiles=()=>{if(busy||reading)return;if(mode==='images')setImages([]);else{setTextFiles(p=>({...p,[mode]:[]}));setPasted('');}setNote('');};
   const base=f=>f.name.replace(/\.[^.]*$/,'');
 
-  const convertText=()=>n2aConvertTextWithEnv({textFiles,pasted,reading,abortRef,setReading,setError,setResults,deck,extraTags,mode,base});
-  const runImages=()=>n2aRunImagesWithEnv({cfg,images,busy,setError,setLog,setBusy,setProgress,abortRef,fresh,cacheRef,setCacheCount,deck,extraTags,sourceTag,aiAnswers,thinking,pushLog,setResults,results});
+  const convertText=()=>n2aConvertTextWithEnv({textFiles,pasted,reading,abortRef:exportAbortRef,setReading,setError,setResults,deck,extraTags,mode,base});
+  const runImages=()=>n2aRunImagesWithEnv({cfg,images,busy,setError,setLog,setBusy,setProgress,abortRef:imagesAbortRef,fresh,cacheRef,setCacheCount,deck,extraTags,sourceTag,aiAnswers,thinking,pushLog,setResults,results});
 
   const saveTranscripts=()=>downloadBlob(new Blob([JSON.stringify(cacheRef.current,null,1)],{type:'application/json'}),'nclex_images_anki_transcripts.json');
   const loadTranscripts=async fl=>{
@@ -23129,7 +23436,7 @@ function NCLEXToAnki(){
     setup={<>
       <Step n="01" title="Converter" lede="Two converters, one Anki format. Every card gets the same layout, tags and a stable GUID, so importing a corrected file updates the notes instead of duplicating them.">
         <div className="segmented-control" role="group" aria-label="NCLEX to Anki converter" style={{marginBottom:14}}>
-          {N2A_MODES.map(m=><button key={m.id} aria-pressed={mode===m.id} onClick={()=>{setMode(m.id);setNote('');setReviewOnly(false);}}>
+          {N2A_MODES.map(m=><button key={m.id} disabled={busy||reading} aria-pressed={mode===m.id} onClick={()=>{if(busy||reading)return;setMode(m.id);setNote('');setReviewOnly(false);}}>
             <div style={{fontSize:13,fontWeight:600,color:mode===m.id?'var(--text-bright)':'var(--text-dim)'}}>{m.icon} {m.title}</div>
             <div style={{fontSize:12,color:'var(--text-dim)',marginTop:2}}>{m.desc}</div>
           </button>)}
@@ -23147,7 +23454,7 @@ function NCLEXToAnki(){
           <div style={{fontSize:28,marginBottom:4,opacity:.6}}>{meta.icon}</div>
           <p style={{fontSize:12,color:'var(--text)'}}>Drop {mode==='images'?'images':'.md / .txt / .pdf files'} or <strong style={{color:'var(--accent)'}}>click to browse</strong></p>
         </div>
-        {files.map((f,i)=><div className="file-chip" key={fileKey(f)}><div className={'f-icon'+(getExt(f.name)==='pdf'?' pdf':'')}>{mode==='images'?'IMG':getExt(f.name).toUpperCase()}</div><span className="f-name">{f.name}</span><span className="f-size">{formatSize(f.size)}</span><button className="f-rm" aria-label={'Remove '+f.name} disabled={busy} onClick={()=>removeFile(i)}>×</button></div>)}
+        {files.map((f,i)=><div className="file-chip" key={fileKey(f)}><div className={'f-icon'+(getExt(f.name)==='pdf'?' pdf':'')}>{mode==='images'?'IMG':getExt(f.name).toUpperCase()}</div><span className="f-name">{f.name}</span><span className="f-size">{formatSize(f.size)}</span><button className="f-rm" aria-label={'Remove '+f.name} disabled={busy||reading} onClick={()=>removeFile(i)}>×</button></div>)}
         {mode==='export'&&<div className="sb-field" style={{marginTop:10}}><label htmlFor="n2a-paste">Or paste a Copy output</label><textarea id="n2a-paste" rows={5} value={pasted} onChange={e=>setPasted(e.target.value)} placeholder="Press Copy in the NCLEX Extractor or Generator, then paste here" style={{width:'100%',fontFamily:'var(--font-mono)',fontSize:12}}/></div>}
         {note&&<div style={{fontSize:12,color:'var(--accent-warm)',marginTop:6,lineHeight:1.5}}>{note}</div>}
       </Step>
@@ -23161,7 +23468,7 @@ function NCLEXToAnki(){
           <input type="checkbox" checked={aiAnswers} onChange={e=>setAiAnswers(e.target.checked)} style={{marginTop:3}}/>
           <span><b>Have Gemini answer</b> questions whose answer or rationale is not in the images. Those cards say so on the back and are tagged AI_Answer / AI_Rationale. Check them against your source.</span>
         </label>
-        <div className="sb-field" style={{marginTop:10}}><label htmlFor="n2a-thinking">Thinking level for reading images</label><select id="n2a-thinking" value={thinking} onChange={e=>setThinking(e.target.value)}>{['low','medium','high','xhigh'].map(v=><option key={v} value={v}>{v}{v==='low'?' (default)':''}</option>)}</select></div>
+        {(()=>{const noXhigh=(typeof geminiIsArgon==='function'&&geminiIsArgon(cfg.hydrogenModel))||(typeof geminiIsCarbon==='function'&&geminiIsCarbon(cfg.hydrogenModel));const effT=noXhigh&&thinking==='xhigh'?'high':thinking;return <div className="sb-field" style={{marginTop:10}}><label htmlFor="n2a-thinking">Thinking level for reading images</label><select id="n2a-thinking" value={effT} onChange={e=>setThinking(e.target.value)}>{['low','medium','high','xhigh'].map(v=><option key={v} value={v} disabled={noXhigh&&v==='xhigh'}>{v}{v==='low'?' (default)':''}{noXhigh&&v==='xhigh'?' (unsupported on '+cfg.hydrogenModel+')':''}</option>)}</select></div>;})()}
         <div style={{fontSize:12,color:'var(--text-dim)',marginTop:6,lineHeight:1.5}}>Model: {cfg.hydrogenModel} (the Hydrogen model in Settings). One call per image, plus one per 8 questions for AI answers.</div>
         <label style={{display:'flex',gap:7,alignItems:'center',fontSize:12,color:'var(--text)',cursor:'pointer',marginTop:10}}><input type="checkbox" checked={fresh} onChange={e=>setFresh(e.target.checked)}/>Ignore cached transcripts and re-read every image</label>
         <div className="act-row" style={{marginTop:10}}>
@@ -23177,7 +23484,7 @@ function NCLEXToAnki(){
         <button className="btn-primary" disabled={mode==='images'?!canRun:!canConvert} onClick={mode==='images'?runImages:convertText}>
           {mode==='images'?(busy?'⏳ Reading images...':'📷 Read '+images.length+' image'+(images.length!==1?'s':'')+' → Anki'):reading?'⏳ Reading PDF...':'🔄 Convert to Anki'}
         </button>
-        {((busy&&mode==='images')||(reading&&mode==='export'))&&<button className="btn-danger" onClick={()=>abortRef.current?.abort()}>Cancel</button>}
+        {((busy&&mode==='images')||(reading&&mode==='export'))&&<button className="btn-danger" onClick={()=>(mode==='images'?imagesAbortRef:exportAbortRef).current?.abort()}>Cancel</button>}
       </div>
       <div className="act-row">
         {(files.length>0||(mode==='export'&&pasted))&&!busy&&!reading&&<button className="btn-secondary" onClick={clearFiles}>Clear</button>}
@@ -23297,8 +23604,9 @@ function NCLEXGenerator(){
   const toggleKbConcept=cn=>setKbSelectedConcepts(p=>p.some(x=>x.toLowerCase()===cn.toLowerCase())?p.filter(x=>x.toLowerCase()!==cn.toLowerCase()):[...p,cn]);
   const toggleKbConditionId=id=>setKbSelectedConditionIds(p=>p.includes(id)?p.filter(x=>x!==id):[...p,id]);
   const clearNclexScope=()=>{setKbSelectedConcepts([]);setKbSelectedConditionIds([]);setKbConditionFilter('');};
-  const recordNclexUsed=useCallback(rec=>setLedger(genLedgerRecord(K.knowledgeBase,'nclex',rec)),[K.knowledgeBase]);
-  const resetNclexHistory=useCallback(()=>setLedger(genLedgerReset(K.knowledgeBase,'nclex')),[K.knowledgeBase]);
+  // v24.0: genLedgerRecord/genLedgerReset already notify useGenLedger subscribers synchronously; avoid duplicate state updates.
+  const recordNclexUsed=useCallback(rec=>{genLedgerRecord(K.knowledgeBase,'nclex',rec);},[K.knowledgeBase]);
+  const resetNclexHistory=useCallback(()=>{genLedgerReset(K.knowledgeBase,'nclex');},[K.knowledgeBase]);
 
   // v18.1: focus matches still go first in selection, but their tier tag stays the KB tier (see NG_GROUNDING_ADAPTER).
   // v20.2: automatically inherit persisted KB numberedPoints when the local Points field is empty, matching AnkiGenerator.
@@ -23562,8 +23870,8 @@ function CaseStudyGenerator(){
   const toggleCaseConcept=cn=>setCaseSelectedConcepts(p=>p.some(x=>x.toLowerCase()===cn.toLowerCase())?p.filter(x=>x.toLowerCase()!==cn.toLowerCase()):[...p,cn]);
   const toggleCaseCondId=id=>setCaseExtraConditionIds(p=>p.includes(id)?p.filter(x=>x!==id):[...p,id]);
   const resetCaseScope=()=>{setCaseSelectedConcepts([]);setCaseExtraConditionIds([]);setCaseFilterText('');};
-  const recordCaseUsed=useCallback(rec=>setLedger(genLedgerRecord(K.knowledgeBase,'cases',rec)),[K.knowledgeBase]);
-  const resetCaseHistory=useCallback(()=>setLedger(genLedgerReset(K.knowledgeBase,'cases')),[K.knowledgeBase]);
+  const recordCaseUsed=useCallback(rec=>{genLedgerRecord(K.knowledgeBase,'cases',rec);},[K.knowledgeBase]);
+  const resetCaseHistory=useCallback(()=>{genLedgerReset(K.knowledgeBase,'cases');},[K.knowledgeBase]);
 
   const caseExcludeSet=useMemo(()=>{const s=genLedgerExcludeSet(ledger,'cases',{excludeOwn:excludePriorCases,excludeOther:excludeNclexFacts});for(const id of rxUnlockedCaseIds)s.delete(String(id).toLowerCase());return s;},[ledger,excludePriorCases,excludeNclexFacts,rxUnlockedCaseIds]);
   const allPriorUsedSet=useMemo(()=>genLedgerExcludeSet(ledger,'cases',{excludeOwn:true,excludeOther:excludeNclexFacts}),[ledger,excludeNclexFacts]);
@@ -23579,6 +23887,8 @@ function CaseStudyGenerator(){
   const caseFactOpts=useMemo(()=>({includeTier2,includeTier3,includeCalculation:types.calculation,includeEducation:types.education,includeBridge:caseIncludeBridge,excludeFactIds:caseExcludeSet.size?caseExcludeSet:null,excludeTopicKeys:caseExcludeTopicSet.size?caseExcludeTopicSet:null,allowContextAnchors}),[includeTier2,includeTier3,types.calculation,types.education,caseIncludeBridge,caseExcludeSet,caseExcludeTopicSet,allowContextAnchors]);
   const selectedFacts=useMemo(()=>activeCondition?(activeCondition.isMixed?selectCaseFactsMulti(activeCondition.conditions,{...caseFactOpts,allConditions:conditions}):selectCaseFacts(activeCondition,{...caseFactOpts,allConditions:conditions})):[],[activeCondition,conditions,caseFactOpts]);
   const freshSelectedCount=useMemo(()=>selectedFacts.filter(f=>!f.contextAnchor&&!allPriorUsedSet.has(String(f.id||'').toLowerCase())).length,[selectedFacts,allPriorUsedSet]);
+  // v24.0 (INT-04): count non-anchor selected facts separately from freshSelectedCount so unchecking "Exclude prior" restores canRun even when all selected facts appeared in earlier cases.
+  const eligibleSelectedCount=useMemo(()=>selectedFacts.filter(f=>!f.contextAnchor).length,[selectedFacts]);
   const anchorSelectedCount=useMemo(()=>selectedFacts.filter(f=>f.contextAnchor).length,[selectedFacts]);
   const reusedSelectedCount=selectedFacts.length-freshSelectedCount-anchorSelectedCount;
   // v15.8: the requested shape drives the sufficiency check, so the warning updates live as
@@ -23682,7 +23992,7 @@ function CaseStudyGenerator(){
   const enabledTypeCount=Object.values(types).filter(Boolean).length;
   const isBusy=busy||batchBusy;
   const caseExhausted=!isBatchMode&&!!activeCondition&&caseExcludeSet.size>0&&freshSelectedCount===0&&caseScopeStats.total>0;
-  const canRun=cfg.apiKey&&(isBatchMode?batchPlan.targets.length>0:(!!activeCondition&&freshSelectedCount>0))&&enabledTypeCount>0&&!isBusy;
+  const canRun=cfg.apiKey&&(isBatchMode?batchPlan.targets.length>0:(!!activeCondition&&eligibleSelectedCount>0&&!caseExhausted))&&enabledTypeCount>0&&!isBusy;
   const errCount=issues.filter(x=>x.sev==='error').length;
 
   // v17.0: condition scope, case shape, logs, validation, the item audit and the case itself
@@ -23921,7 +24231,9 @@ function CaseRenderer({caseStudy:cs}){
   const setClozePick=(qk,bid,val)=>setPicks(prev=>({...prev,[qk]:{...(prev[qk]||{}),[bid]:val}}));
   const setMatrixPick=(qk,rid,cid,multi)=>setPicks(prev=>{const cur=[...(prev[qk]||[])],tok=rid+':'+cid;return{...prev,[qk]:multi?(cur.includes(tok)?cur.filter(x=>x!==tok):[...cur,tok]):[...cur.filter(x=>!x.startsWith(rid+':')),...(cur.includes(tok)?[]:[tok])]};});
   const p=cs.patient||{};
-  const dispCond=factIndex&&typeof caseResolveUsedFactCategories==='function'?caseResolveUsedFactCategories(cs,factIndex).displayCondition:(cs.condition||'');
+  // v24.0: memoize caseResolveUsedFactCategories so interactive Bowtie/Matrix/Cloze picks do not rescan every stage on each click (guards minimal test ReactStubs without useMemo).
+  const _resolveDispCond=()=>factIndex&&typeof caseResolveUsedFactCategories==='function'?caseResolveUsedFactCategories(cs,factIndex).displayCondition:(cs.condition||'');
+  const dispCond=typeof React.useMemo==='function'?React.useMemo(_resolveDispCond,[cs,factIndex]):_resolveDispCond();
   return <div style={{fontSize:14,lineHeight:1.6}}>
     <div style={{fontSize:14,color:'var(--text-dim)',marginBottom:4}}>{dispCond} · {cs.difficulty}{(p.age||p.sex)?' · '+[p.age&&p.age+' y/o',p.sex].filter(Boolean).join(' '):''}</div>
     {p.background&&<div style={{fontSize:14,color:'var(--text-dim)',marginBottom:14,fontStyle:'italic'}}>{p.background}</div>}
@@ -24314,6 +24626,13 @@ function GizmoImporter(){
 function ConfigSidebar({onClose,activeTool}){
   const cfg=useConfig();
   const [showProfiles,setShowProfiles]=useState(false);
+  // v24.0: draft-buffer Gemini API key with 250ms debounce + onBlur flush so typing never re-renders all mounted tabs on every keystroke.
+  const [apiKeyDraft,setApiKeyDraft]=useState(cfg.apiKey||'');
+  const apiKeyTimerRef=useRef(null);
+  useEffect(()=>{if(apiKeyTimerRef.current){clearTimeout(apiKeyTimerRef.current);apiKeyTimerRef.current=null;}setApiKeyDraft(cfg.apiKey||'');},[cfg.apiKey]);
+  useEffect(()=>()=>{if(apiKeyTimerRef.current)clearTimeout(apiKeyTimerRef.current);},[]);
+  const flushApiKey=val=>{if(apiKeyTimerRef.current){clearTimeout(apiKeyTimerRef.current);apiKeyTimerRef.current=null;}const clean=String(val||'').trim();if(clean!==cfg.apiKey)cfg.setApiKey(clean);};
+  const onApiKeyChange=val=>{setApiKeyDraft(val);if(apiKeyTimerRef.current)clearTimeout(apiKeyTimerRef.current);apiKeyTimerRef.current=setTimeout(()=>{apiKeyTimerRef.current=null;const clean=String(val||'').trim();if(clean!==cfg.apiKey)cfg.setApiKey(clean);},250);};
   // v18.0 (review L5): a typed model ID was saved raw (spaces included) and checked only on reload, which silently
   // reverted it to the default. It is now trimmed and checked against MODEL_ID_RE as typed: a valid ID is used and
   // saved at once; an invalid one stays in the field, marked invalid, and the last valid ID keeps running.
@@ -24356,8 +24675,8 @@ function ConfigSidebar({onClose,activeTool}){
         <div className="sb-field">
           {/* v20.2: password-manager ignore attributes and explicit Clear button prevent auto-save prompts and let shared workstations clear sessionStorage. */}
           <div style={{display:'flex',gap:6,alignItems:'center'}}>
-            <input id="suite-api-key" aria-describedby="suite-api-help" autoComplete="off" type="password" data-1p-ignore="true" data-lpignore="true" data-form-type="other" value={cfg.apiKey} onChange={e=>cfg.setApiKey(e.target.value.trim())} placeholder="AIza..." spellCheck="false" style={{flex:1}}/>
-            {cfg.apiKey&&<button type="button" className="btn-secondary" aria-label="Clear Gemini API key" style={{padding:'4px 10px',fontSize:12,flexShrink:0}} onClick={()=>cfg.setApiKey('')}>Clear</button>}
+            <input id="suite-api-key" aria-describedby="suite-api-help" autoComplete="off" type="password" data-1p-ignore="true" data-lpignore="true" data-form-type="other" value={apiKeyDraft} onChange={e=>onApiKeyChange(e.target.value)} onBlur={e=>flushApiKey(e.target.value)} placeholder="AIza..." spellCheck="false" style={{flex:1}}/>
+            {(apiKeyDraft||cfg.apiKey)&&<button type="button" className="btn-secondary" aria-label="Clear Gemini API key" style={{padding:'4px 10px',fontSize:12,flexShrink:0}} onClick={()=>cfg.setApiKey('')}>Clear</button>}
           </div>
           <div className="sb-hint" id="suite-api-help">Kept for this browser session. Sent only to Google’s API when you run a tool (with per-request prompt logging disabled via store: false; free-tier keys remain subject to Google AI Studio terms).</div>
         </div>
@@ -24381,14 +24700,14 @@ function ConfigSidebar({onClose,activeTool}){
             <div style={{fontSize:12,color:'var(--text-dim)',marginTop:3,marginBottom:7}}>↑ what the open tab will use</div>
             <button className="btn-secondary" aria-expanded={showProfiles} aria-controls="suite-profiles" style={{width:'100%'}} onClick={()=>setShowProfiles(s=>!s)}>{showProfiles?'Hide':'Customize'} per-tool profiles</button>
             {showProfiles&&<div id="suite-profiles" style={{marginTop:8,paddingTop:8,borderTop:'1px solid var(--border)'}}>
-              {PROFILE_ROWS.map(row=>{const p=cfg.profiles[row.id]||TOOL_PROFILE_DEFAULTS[row.id];const isArg=m=>{const id=m==='neon'?cfg.neonModel:cfg.hydrogenModel;return typeof geminiIsArgon==='function'?geminiIsArgon(id):/argon/i.test(String(id||''));};return(
+              {PROFILE_ROWS.map(row=>{const p=cfg.profiles[row.id]||TOOL_PROFILE_DEFAULTS[row.id];const isArg=m=>{const id=m==='neon'?cfg.neonModel:cfg.hydrogenModel;return (typeof geminiIsArgon==='function'?geminiIsArgon(id):/argon/i.test(String(id||'')))||(typeof geminiIsCarbon==='function'?geminiIsCarbon(id):/carbon/i.test(String(id||'')));};return(
                 <div key={row.id} style={{marginBottom:8}}>
                   <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:3,gap:6}}>
                     <span style={{fontSize:12,color:'var(--text-dim)',whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>{row.label}</span>
                     <button className="btn-secondary" aria-label={row.label+': use '+(p.m==='neon'?'Hydrogen':'Neon')} onClick={()=>{const nm=p.m==='neon'?'hydrogen':'neon';cfg.setProfile(row.id,{m:nm,...(isArg(nm)&&p.lv==='xhigh'?{lv:'high'}:{})});}} style={{flexShrink:0,background:p.m==='neon'?'var(--orange-soft)':'var(--bg-input)',color:p.m==='neon'?'var(--accent2)':'var(--text)'}}>{p.m==='neon'?'Neon':'Hydrogen'}</button>
                   </div>
                   <div className="level-pills">
-                    {['low','medium','high','xhigh'].map(lv=>{const dis=isArg(p.m)&&lv==='xhigh';return <button key={lv} type="button" disabled={dis} title={dis?'xhigh is supported on Hydrogen and Neon; Argon supports low, medium, and high':undefined} aria-pressed={p.lv===lv} aria-label={row.label+': '+lv+' thinking'} className={`level-pill ${p.lv===lv?'on':''}`} onClick={()=>!dis&&cfg.setProfile(row.id,{lv})}>{lv}</button>;})}
+                    {['low','medium','high','xhigh'].map(lv=>{const dis=isArg(p.m)&&lv==='xhigh';return <button key={lv} type="button" disabled={dis} title={dis?'xhigh is supported on Hydrogen and Neon; Argon and Carbon support low, medium, and high':undefined} aria-pressed={p.lv===lv} aria-label={row.label+': '+lv+' thinking'} className={`level-pill ${p.lv===lv?'on':''}`} onClick={()=>!dis&&cfg.setProfile(row.id,{lv})}>{lv}</button>;})}
                   </div>
                 </div>
               );})}
@@ -24404,8 +24723,8 @@ function ConfigSidebar({onClose,activeTool}){
             </div>
             <label style={{fontSize:12,color:'var(--text-dim)',display:'block',marginBottom:4,fontWeight:500}}>Thinking Level · {cfg.thinkingMode?'Neon':'Hydrogen'}</label>
             <div className="level-pills">
-              {['low','medium','high','xhigh'].map(lv=>{const activeId=cfg.thinkingMode?cfg.neonModel:cfg.hydrogenModel;const dis=(typeof geminiIsArgon==='function'?geminiIsArgon(activeId):/argon/i.test(String(activeId||'')))&&lv==='xhigh';return(
-                <button key={lv} type="button" disabled={dis} title={dis?'xhigh is supported on Hydrogen and Neon; Argon supports low, medium, and high':undefined} aria-pressed={cfg.thinkingLevel===lv} aria-label={lv+' thinking level'} className={`level-pill ${cfg.thinkingLevel===lv?'on':''}`} onClick={()=>!dis&&cfg.setThinkingLevel(lv)}>{lv}</button>
+              {['low','medium','high','xhigh'].map(lv=>{const activeId=cfg.thinkingMode?cfg.neonModel:cfg.hydrogenModel;const dis=((typeof geminiIsArgon==='function'?geminiIsArgon(activeId):/argon/i.test(String(activeId||'')))||(typeof geminiIsCarbon==='function'?geminiIsCarbon(activeId):/carbon/i.test(String(activeId||''))))&&lv==='xhigh';return(
+                <button key={lv} type="button" disabled={dis} title={dis?'xhigh is supported on Hydrogen and Neon; Argon and Carbon support low, medium, and high':undefined} aria-pressed={cfg.thinkingLevel===lv} aria-label={lv+' thinking level'} className={`level-pill ${cfg.thinkingLevel===lv?'on':''}`} onClick={()=>!dis&&cfg.setThinkingLevel(lv)}>{lv}</button>
               );})}
             </div>
             <div className="sb-hint" style={{marginTop:5}}>Set per model — Hydrogen and Neon remember their levels independently (both support low, medium, high, and xhigh). Every tool uses the active one, except NCLEX to Anki, which always uses the Hydrogen model.</div>
@@ -24500,7 +24819,18 @@ function App(){
   useEffect(()=>{
     const onStorage=ev=>{
       let ls=null;try{ls=localStorage;}catch(e){return;}
-      if(!ev||!ev.key||ev.storageArea!==ls)return;
+      if(!ev||ev.storageArea!==ls)return;
+      // v24.0: handle localStorage.clear() (ev.key === null) by resetting all persisted settings & vault key cache.
+      if(ev.key===null){
+        const next=loadModelSettings(ls);
+        setHydrogenModel(next.hydrogenModel);setNeonModel(next.neonModel);
+        setThinkingMode(next.thinkingMode);setHydrogenLevel(next.hydrogenLevel);setNeonLevel(next.neonLevel);
+        setAutoProfile(true);
+        setProfiles(TOOL_PROFILE_DEFAULTS);
+        setNclexProUrlState('');
+        if(typeof nclexProClearVaultKeyCache==='function')nclexProClearVaultKeyCache();
+        return;
+      }
       if(ev.key===MODEL_SETTINGS_KEY){
         const next=loadModelSettings(ls);
         setHydrogenModel(next.hydrogenModel);setNeonModel(next.neonModel);
@@ -24623,14 +24953,17 @@ function App(){
   // active model's level; setThinkingLevel routes the write to that model's level.
   // Single resolution point for "what model and thinking level does this tool use?"
   // Auto on -> the tool's profile row. Auto off -> the manual global toggle, unchanged.
-  // v21.10 (Phase 3): clamp Argon xhigh -> high in live state, forTool, and cfg.thinkingLevel so switching either model slot to Argon never sends xhigh (HTTP 400) or renders a disabled+active pill.
+  // v21.10 (Phase 3) + v24.0: clamp Argon and Carbon xhigh -> high in live state, forTool, and cfg.thinkingLevel so switching either model slot never sends xhigh (HTTP 400).
+  const _noXhigh=m=>(typeof geminiIsArgon==='function'&&geminiIsArgon(m))||(typeof geminiIsCarbon==='function'&&geminiIsCarbon(m));
   useEffect(()=>{
     if(geminiIsArgon(neonModel)&&neonLevel==='xhigh')setNeonLevel('high');
     if(geminiIsArgon(hydrogenModel)&&hydrogenLevel==='xhigh')setHydrogenLevel('high');
-    if(geminiIsArgon(neonModel)||geminiIsArgon(hydrogenModel))setProfiles(p=>{let ch=false,n={...p};for(const k of Object.keys(n))if(n[k].lv==='xhigh'&&geminiIsArgon(n[k].m==='neon'?neonModel:hydrogenModel)){n[k]={...n[k],lv:'high'};ch=true;}return ch?n:p;});
+    if(typeof geminiIsCarbon==='function'&&geminiIsCarbon(neonModel)&&neonLevel==='xhigh')setNeonLevel('high');
+    if(typeof geminiIsCarbon==='function'&&geminiIsCarbon(hydrogenModel)&&hydrogenLevel==='xhigh')setHydrogenLevel('high');
+    if(_noXhigh(neonModel)||_noXhigh(hydrogenModel))setProfiles(p=>{let ch=false,n={...p};for(const k of Object.keys(n))if(n[k].lv==='xhigh'&&_noXhigh(n[k].m==='neon'?neonModel:hydrogenModel)){n[k]={...n[k],lv:'high'};ch=true;}return ch?n:p;});
   },[neonModel,hydrogenModel,neonLevel,hydrogenLevel]);
   const forTool=useCallback(id=>{
-    const clamp=(m,lv)=>typeof geminiIsArgon==='function'&&geminiIsArgon(m)&&lv==='xhigh'?'high':lv;
+    const clamp=(m,lv)=>((typeof geminiIsArgon==='function'&&geminiIsArgon(m))||(typeof geminiIsCarbon==='function'&&geminiIsCarbon(m)))&&lv==='xhigh'?'high':lv;
     if(autoProfile){
       const p=profiles[id]||TOOL_PROFILE_DEFAULTS[id]||{m:'hydrogen',lv:'low'},m=p.m==='neon'?neonModel:hydrogenModel;
       return{model:m,level:clamp(m,p.lv),family:p.m,auto:true};
@@ -24641,7 +24974,7 @@ function App(){
 
   // v17.3: activeTool left this context; it invalidated every mounted tool on each tab switch and only the settings drawer read it.
   const activeModel=thinkingMode?neonModel:hydrogenModel;
-  const cfg=useMemo(()=>({apiKey,setApiKey,nclexProPass,setNclexProPass,nclexProUrl,setNclexProUrl,hydrogenModel,setHydrogenModel,neonModel,setNeonModel,thinkingMode,setThinkingMode,hydrogenLevel,neonLevel,thinkingLevel:(geminiIsArgon(activeModel)&&(thinkingMode?neonLevel:hydrogenLevel)==='xhigh')?'high':(thinkingMode?neonLevel:hydrogenLevel),setThinkingLevel:thinkingMode?setNeonLevel:setHydrogenLevel,activeModel,autoProfile,setAutoProfile,profiles,setProfile,resetProfiles,forTool}),[apiKey,nclexProPass,nclexProUrl,setNclexProUrl,hydrogenModel,neonModel,thinkingMode,hydrogenLevel,neonLevel,activeModel,autoProfile,profiles,setProfile,resetProfiles,forTool]);
+  const cfg=useMemo(()=>({apiKey,setApiKey,nclexProPass,setNclexProPass,nclexProUrl,setNclexProUrl,hydrogenModel,setHydrogenModel,neonModel,setNeonModel,thinkingMode,setThinkingMode,hydrogenLevel,neonLevel,thinkingLevel:(_noXhigh(activeModel)&&(thinkingMode?neonLevel:hydrogenLevel)==='xhigh')?'high':(thinkingMode?neonLevel:hydrogenLevel),setThinkingLevel:thinkingMode?setNeonLevel:setHydrogenLevel,activeModel,autoProfile,setAutoProfile,profiles,setProfile,resetProfiles,forTool}),[apiKey,nclexProPass,nclexProUrl,setNclexProUrl,hydrogenModel,neonModel,thinkingMode,hydrogenLevel,neonLevel,activeModel,autoProfile,profiles,setProfile,resetProfiles,forTool]);
 
   // O(1) fact lookup, rebuilt only when the KB changes — powers FactTag and the drawer.
   const factIndex=useMemo(()=>buildFactIndex(knowledgeBase),[knowledgeBase]);
@@ -24751,7 +25084,7 @@ function App(){
   );
 }
 
-try{if(!window.React)throw new Error('React failed to load.');if(!window.ReactDOM)throw new Error('ReactDOM failed to load.');const _hasPurify=()=>Boolean(window.DOMPurify&&typeof window.DOMPurify.sanitize==='function'&&window.DOMPurify.isSupported);const _failMount=e=>{console.error(e);window.__latteBootFail?.(e?.message||String(e));};const _mountApp=()=>{if(!_hasPurify()){if(typeof _renderSanitizerHaltBanner==='function')_renderSanitizerHaltBanner();return;}if(typeof ensureDomPurifyHooks==='function')ensureDomPurifyHooks();ReactDOM.createRoot(document.getElementById('root')).render(<BootErrorBoundary><App/></BootErrorBoundary>);window.__latteMounted=true;};if(_hasPurify())_mountApp();else if(window.__domPurifyReady)window.__domPurifyReady.then(_mountApp).catch(_failMount);else _mountApp();}catch(e){console.error(e);window.__latteBootFail?.(e.message||String(e));}
+try{if(!window.React)throw new Error('React failed to load.');if(!window.ReactDOM)throw new Error('ReactDOM failed to load.');const _hasPurify=()=>Boolean(window.DOMPurify&&typeof window.DOMPurify.sanitize==='function'&&window.DOMPurify.isSupported);const _failMount=e=>{console.error(e);window.__latteBootFail?.(e?.message||String(e));};const _mountApp=()=>{if(window.__latteBootFailed)return;if(!_hasPurify()){if(typeof _renderSanitizerHaltBanner==='function')_renderSanitizerHaltBanner();return;}if(typeof ensureDomPurifyHooks==='function')ensureDomPurifyHooks();ReactDOM.createRoot(document.getElementById('root')).render(<BootErrorBoundary><App/></BootErrorBoundary>);window.__latteMounted=true;};if(_hasPurify())_mountApp();else if(window.__domPurifyReady)window.__domPurifyReady.then(_mountApp).catch(_failMount);else _mountApp();}catch(e){console.error(e);window.__latteBootFail?.(e.message||String(e));}
 </script>
 </body>
 </html>

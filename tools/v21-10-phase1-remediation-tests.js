@@ -118,7 +118,7 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
       exp.cards.length === 1 &&
       exp.outName === 'hf_exam_anki.txt' &&
       exp.cards[0].tags.includes('Exam1') &&
-      S.includes('const convertText=()=>n2aConvertTextWithEnv({textFiles,pasted,reading,abortRef,setReading,setError,setResults,deck,extraTags,mode,base});'));
+      S.includes('const convertText=()=>n2aConvertTextWithEnv({textFiles,pasted,reading,abortRef:exportAbortRef,setReading,setError,setResults,deck,extraTags,mode,base});'));
   }
 
   // 3. C2 — itemParseAuditVerdict only downgrades Criterion-11-exclusive FAILs

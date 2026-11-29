@@ -14,7 +14,7 @@ module.exports = async function runCourseAnalyzerTests(S, t) {
   const pointsCode = span(S, 'function parseAndNumberPoints(', '// 2. Formatted string to inject');
 
   const buildHelpers = (stubs = {}) => new Function(
-    'getExt', 'cardFileId', 'kbSourceUnits', 'destroyPdfDoc', 'geminiRequest', 'extractJSON', 'redactApiSecrets',
+    'getExt', 'cardFileId', 'kbSourceUnits', 'destroyPdfDoc', 'callGemini', 'geminiHaltsBatch', 'extractJSON', 'redactApiSecrets',
     pointsCode + '\n' + helperCode + '\n' +
     'return {COURSE_ANALYZER_PROMPT,COURSE_ANALYZER_JSON_SCHEMA,COURSE_ANALYZER_SAFETY_BULLET,COURSE_ANALYZER_RETENTION_FOOTER,COURSE_ANALYZER_FILE_ROLES,COURSE_ANALYZER_EXAM_PRESETS,' +
     'caSplitExamTargets,caHasExamPreset,caToggleExamPreset,caBuildExamTailoringHint,caInferFileRole,caDefaultCarryToKb,caNormalizeAnalysis,caMergeAnalysisParts,caFormatCoverageMarkdown,caFormatAllMarkdown,caBuildKbHandoff,caReadSourceFile,caSegmentMaterials,caRunAnalysisWithEnv,parseAndNumberPoints};'
@@ -23,7 +23,8 @@ module.exports = async function runCourseAnalyzerTests(S, t) {
     stubs.cardFileId || (f => `${f.name}|${f.size || 0}|${f.lastModified || 0}`),
     stubs.kbSourceUnits || (async () => []),
     stubs.destroyPdfDoc || (() => {}),
-    stubs.geminiRequest || (async () => '{}'),
+    stubs.callGemini || (async () => '{}'),
+    stubs.geminiHaltsBatch || (() => false),
     stubs.extractJSON || (raw => JSON.parse(raw)),
     stubs.redactApiSecrets || ((msg, key) => (key ? String(msg).split(key).join('[redacted]') : String(msg)))
   );
@@ -158,8 +159,8 @@ module.exports = async function runCourseAnalyzerTests(S, t) {
       ? [{ kind: 'page', n: 1, text: 'NUR221 Exam 2 covers Perfusion and Gas Exchange.' }]
       : [{ kind: 'slide', n: 1, text: '[Slide 1] Heart failure: crackles, S3 gallop, furosemide K+ hold.' }],
     destroyPdfDoc: f => destroyed.push(f.name),
-    geminiRequest: async (apiKey, model, body, opts) => {
-      reqs.push({ apiKey, model, body, opts });
+    callGemini: async (apiKey, model, parts, opts) => {
+      reqs.push({ apiKey, model, parts, opts });
       return JSON.stringify({
         course: 'NUR221',
         exam: 'Exam 2',
@@ -200,8 +201,8 @@ module.exports = async function runCourseAnalyzerTests(S, t) {
     outBusy === false && outErr === '' && outProg === 100 && abortRef.current === null &&
     reqs.length === 1 &&
     reqs[0].opts.stream === true &&
-    reqs[0].body.systemInstruction.parts[0].text === R.COURSE_ANALYZER_PROMPT &&
-    reqs[0].body.generationConfig.responseJsonSchema === R.COURSE_ANALYZER_JSON_SCHEMA &&
+    reqs[0].opts.systemInstruction === R.COURSE_ANALYZER_PROMPT &&
+    reqs[0].opts.generationConfig.responseJsonSchema === R.COURSE_ANALYZER_JSON_SCHEMA &&
     destroyed.join(',') === 'NUR221_Syllabus.pdf' &&
     outRes !== null &&
     outConcepts === 'Perfusion' &&
@@ -213,7 +214,7 @@ module.exports = async function runCourseAnalyzerTests(S, t) {
   let redErr = '';
   const E = buildHelpers({
     kbSourceUnits: async () => [{ kind: 'slide', n: 1, text: '[Slide 1] Content' }],
-    geminiRequest: async () => { throw new Error('HTTP 403 for key AIzaSecretLeak123456'); }
+    callGemini: async () => { throw new Error('HTTP 403 for key AIzaSecretLeak123456'); }
   });
   await E.caRunAnalysisWithEnv({
     cfg: { apiKey: 'AIzaSecretLeak123456', autoProfile: true, forTool: () => ({ model: 'gemini-4-hydrogen', level: 'medium' }) },
@@ -251,8 +252,8 @@ module.exports = async function runCourseAnalyzerTests(S, t) {
   const compReqs = [];
   const C = buildHelpers({
     kbSourceUnits: async () => [{ kind: 'slide', n: 1, text: '[Slide 1] Perfusion cues.' }],
-    geminiRequest: async (_key, _model, body) => {
-      compReqs.push(body);
+    callGemini: async (_key, _model, parts) => {
+      compReqs.push(parts);
       return JSON.stringify({
         course: 'NUR221', exam: 'Exam 2 + HESI Comprehensive',
         overarchingConcepts: ['Perfusion'], outcomes: ['Prioritize safety'],
@@ -270,12 +271,12 @@ module.exports = async function runCourseAnalyzerTests(S, t) {
     setBusy: () => {}, setError: () => {}, setProg: () => {}, setLogs: () => {}, pushLog: () => {},
     setResult: () => {}, setEditConcepts: () => {}, setEditOutcomes: () => {}, setEditPoints: () => {}, setEditExtra: () => {}
   });
-  const sentComboPrompt = compReqs[0]?.contents?.[0]?.parts?.[0]?.text || '';
+  const sentComboPrompt = compReqs[0]?.[0]?.text || '';
   t('v21.10: caBuildExamTailoringHint selects unit, comprehensive, combined, or empty lens and caRunAnalysisWithEnv injects it into the request prompt',
     unitLens.includes('EXAM TAILORING LENS (UNIT EXAM)') &&
     compLens.includes('EXAM TAILORING LENS (COMPREHENSIVE / STANDARDIZED EXAM)') &&
     comboLens.includes('EXAM TAILORING LENS (COMBINED UNIT + STANDARDIZED/COMPREHENSIVE)') &&
     neutralLens === '' &&
     sentComboPrompt.includes('EXAM TAILORING LENS (COMBINED UNIT + STANDARDIZED/COMPREHENSIVE)') &&
-    reqs[0].body.contents[0].parts[0].text.includes('EXAM TAILORING LENS (UNIT EXAM)'));
+    reqs[0].parts[0].text.includes('EXAM TAILORING LENS (UNIT EXAM)'));
 };

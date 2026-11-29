@@ -72,11 +72,18 @@ function createAuditCaller(config, key, deps = {}) {
     if (!config.live || config.dryRun) throw new Error('Live audit requires --live and per-run human authorization');
     // v21.10 (Phase 5 M17): align wire format with shipped itemAudit (static rubric in systemInstruction when marker present), encode model ID, catch transient fetch rejections, honor 4-attempt ceiling, and respect cliRetryDelayMs 600s cap.
     const promptStr = String(prompt || '');
-    const splitMarker = '\n\n═══ THE CASE, AS THE STUDENT SEES IT ═══\n';
-    const cut = promptStr.indexOf(splitMarker);
+    const split = typeof deps.splitPrompt === 'function'
+      ? deps.splitPrompt(promptStr)
+      : (() => {
+        const splitMarker = '\n\n═══ THE CASE, AS THE STUDENT SEES IT ═══\n';
+        const cut = promptStr.indexOf(splitMarker);
+        return cut > 0
+          ? { systemInstruction: promptStr.slice(0, cut), userPrompt: promptStr.slice(cut + 2) }
+          : { systemInstruction: '', userPrompt: promptStr };
+      })();
     const body = {
-      ...(cut > 0 ? { systemInstruction: { parts: [{ text: promptStr.slice(0, cut) }] } } : {}),
-      contents: [{ parts: [{ text: cut > 0 ? promptStr.slice(cut + 2) : promptStr }] }],
+      ...(split.systemInstruction ? { systemInstruction: { parts: [{ text: split.systemInstruction }] } } : {}),
+      contents: [{ parts: [{ text: split.userPrompt }] }],
       generationConfig: { maxOutputTokens: measurementOutputCap(config.model), thinkingConfig: { thinkingLevel: config.level } },
       safetySettings: SAFETY,
       ...(storeUnsupported ? {} : { store: false })
@@ -244,7 +251,9 @@ async function runMeasurement(config, jobs, audit, callOnce) {
       const result = await callOnce(job.prompt, observation);
       // The app keeps malformed verdicts inspectable as REVIEW. A measurement must not
       // treat a missing verdict as a completed rating merely because of that UI fallback.
-      if (!/^(?:PASS\b|FAIL\s*[—–\-:]\s*\S|REVIEW\s*[—–\-:]\s*\S)/im.test(result.text)) {
+      // v24.0: normalize leading Markdown wrappers identically to itemParseAuditVerdict before checking explicit verdicts.
+      const cleanLines = String(result.text || '').split(/\r?\n/).map(l => l.trim().replace(/^[*_`]+|[*_`]+$/g, '').replace(/^([A-Z]+)[*_`]+(?=\s|$|[—–\-:])/, '$1'));
+      if (!cleanLines.some(l => /^(?:PASS\b|FAIL\s*[—–\-:]\s*\S|REVIEW\s*[—–\-:]\s*\S)/i.test(l))) {
         throw new Error('Audit response has no explicit verdict');
       }
       const verdict = audit.itemParseAuditVerdict(result.text);
@@ -299,7 +308,7 @@ async function main(argv = process.argv.slice(2), deps = {}) {
     if (config.dryRun) return 0;
     log('--live does not replace the required human authorization for this run.');
     measuring = true;
-    const summary = await runMeasurement(config, jobs, audit, createAuditCaller(config, key, deps));
+    const summary = await runMeasurement(config, jobs, audit, createAuditCaller(config, key, { ...deps, splitPrompt: deps.splitPrompt || audit.itemSplitAuditPrompt }));
     const report = { generatedAt: new Date().toISOString(),
       config: { model: config.model, thinkingLevel: config.level, runs: config.runs,
         width: config.width, html: path.basename(suiteFile), profile: config.profile }, plan,

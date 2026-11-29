@@ -143,6 +143,29 @@ module.exports = async function runNclexProSyncTests(S, t) {
   const authSalt = authSaltRaw.toString('base64');
   const encSalt = encSaltRaw.toString('base64');
   const v2Iterations = 200000;
+  // Pre-derive v2 test keys so our HTTP 409 mock returns a genuine encrypted concurrent writer blob ({ conflict: true, current: { rev: 2, payload } })
+  const enc = new TextEncoder();
+  const v2Concat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; };
+  const baseKeyV2 = await webcrypto.subtle.importKey('raw', enc.encode('SecretTestPhrase!99'), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+  const expectedAuthBits = await webcrypto.subtle.deriveBits({ name: 'PBKDF2', salt: v2Concat(enc.encode('nclex-auth-v2:'), authSaltRaw), iterations: v2Iterations, hash: 'SHA-256' }, baseKeyV2, 256);
+  const expectedAuthToken = Buffer.from(expectedAuthBits).toString('base64');
+  const expectedAesKey = await webcrypto.subtle.deriveKey({ name: 'PBKDF2', salt: v2Concat(enc.encode('nclex-enc-v2:'), encSaltRaw), iterations: v2Iterations, hash: 'SHA-256' }, baseKeyV2, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const encryptBankV2 = async obj => {
+    const iv = webcrypto.getRandomValues(new Uint8Array(12));
+    const ct = await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode('nclex-v2:ai_bank:v1') }, expectedAesKey, enc.encode(JSON.stringify(obj)));
+    const out = new Uint8Array(12 + ct.byteLength);
+    out.set(iv, 0); out.set(new Uint8Array(ct), 12);
+    return Buffer.from(out).toString('base64');
+  };
+  const concurrentRemotePayload = await encryptBankV2({
+    version: '1.0',
+    updatedAt: '2026-11-28T00:00:00.000Z',
+    sets: [{ setId: 'set-concurrent-1', title: 'Concurrent Remote Set', itemCount: 1, count: 1 }],
+    items: [{ id: 'ai_remote_1', setId: 'set-concurrent-1', t: 'single', q: 'Concurrent remote Q?', opts: ['A', 'B', 'C', 'D'], cor: 0 }],
+    deletedSetIds: [],
+    deletedSetAt: {},
+  });
+  let getCalls = 0;
   const mockEnv = loadEnv(async (url, opts = {}) => {
     if (opts.redirect === 'error') sawRedirectError = true;
     if (url.endsWith('/api/meta')) {
@@ -150,6 +173,7 @@ module.exports = async function runNclexProSyncTests(S, t) {
     }
     if (opts.headers && opts.headers['X-Vault-Token']) sawToken = opts.headers['X-Vault-Token'];
     if (url.endsWith('/api/ai-bank') && (!opts.method || opts.method === 'GET')) {
+      getCalls++;
       return { ok: true, status: 200, json: async () => storedPayload ? { rev: remoteRev, payload: storedPayload } : { empty: true, rev: 0, payload: null } };
     }
     if (url.endsWith('/api/ai-bank') && opts.method === 'PUT') {
@@ -158,9 +182,10 @@ module.exports = async function runNclexProSyncTests(S, t) {
       sawExpectedRev.push(b.expectedRev);
       sawEncVer.push(b.encVer);
       if (putCalls === 1) {
-        // Simulate concurrent writer bumping rev before our first PUT lands
+        // v24.0: real Worker 409 contract returns { conflict: true, current: { rev: 2, payload } }; sync client must reuse current directly without a redundant GET and merge the concurrent set.
         remoteRev = 2;
-        return { ok: false, status: 409, json: async () => ({ error: 'Conflict', currentRev: 2 }) };
+        storedPayload = concurrentRemotePayload;
+        return { ok: false, status: 409, json: async () => ({ error: 'Conflict', conflict: true, current: { rev: 2, payload: concurrentRemotePayload } }) };
       }
       storedPayload = b.payload;
       remoteRev = b.expectedRev + 1;
@@ -169,13 +194,6 @@ module.exports = async function runNclexProSyncTests(S, t) {
     return { ok: false, status: 404, json: async () => ({}) };
   });
   const syncRes = await mockEnv.nclexProSyncToCloud(csOut, { url: testVaultUrl, passphrase: 'SecretTestPhrase!99' });
-  // Independently verify v2 domain-separated PBKDF2 token, AES-GCM endpoint-bound AAD, and gzipped plaintext
-  const enc = new TextEncoder();
-  const v2Concat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; };
-  const baseKeyV2 = await webcrypto.subtle.importKey('raw', enc.encode('SecretTestPhrase!99'), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
-  const expectedAuthBits = await webcrypto.subtle.deriveBits({ name: 'PBKDF2', salt: v2Concat(enc.encode('nclex-auth-v2:'), authSaltRaw), iterations: v2Iterations, hash: 'SHA-256' }, baseKeyV2, 256);
-  const expectedAuthToken = Buffer.from(expectedAuthBits).toString('base64');
-  const expectedAesKey = await webcrypto.subtle.deriveKey({ name: 'PBKDF2', salt: v2Concat(enc.encode('nclex-enc-v2:'), encSaltRaw), iterations: v2Iterations, hash: 'SHA-256' }, baseKeyV2, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
   const rawStored = new Uint8Array(Buffer.from(storedPayload, 'base64'));
   const plainBuf = await webcrypto.subtle.decrypt({ name: 'AES-GCM', iv: rawStored.slice(0, 12), additionalData: enc.encode('nclex-v2:ai_bank:v1') }, expectedAesKey, rawStored.slice(12));
   const plainU8 = new Uint8Array(plainBuf);
@@ -183,12 +201,13 @@ module.exports = async function runNclexProSyncTests(S, t) {
   const unzippedText = await new Response(new Blob([plainU8]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
   const unzippedObj = JSON.parse(unzippedText);
   t('nclexProSyncToCloud E2E-encrypts with v2 PBKDF2 + AES-256-GCM AAD + gzip, sends expectedRev + encVer:2 + redirect:error, and auto-recovers from HTTP 409 Conflict',
-    syncRes.ok === true && syncRes.syncedCount === 4 && syncRes.totalAiCount === 4 &&
-    putCalls === 2 && sawRedirectError &&
-    sawExpectedRev[0] === 0 && sawExpectedRev[1] === 0 &&
+    syncRes.ok === true && syncRes.syncedCount === 4 && syncRes.totalAiCount === 5 &&
+    putCalls === 2 && getCalls === 1 && sawRedirectError &&
+    sawExpectedRev[0] === 0 && sawExpectedRev[1] === 2 &&
     sawEncVer[0] === 2 && sawEncVer[1] === 2 &&
     sawToken === expectedAuthToken &&
-    isGzipped && Array.isArray(unzippedObj.items) && unzippedObj.items.length === 4 &&
+    isGzipped && Array.isArray(unzippedObj.items) && unzippedObj.items.length === 5 &&
+    unzippedObj.items.some(it => it.id === 'ai_remote_1') &&
     typeof storedPayload === 'string' && !storedPayload.includes('furosemide') && !storedPayload.includes('Pulmonary edema'));
 
   // 5. Fail-closed NGN & Ordering converters report skipped count instead of fabricating index-0 / identity answers

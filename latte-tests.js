@@ -16,7 +16,7 @@
 'use strict';
 const fs = require('fs');
 const { NAME_CLASH_RE, resolveSuiteFile, extractAnchoredRegex } = require('./tools/repo-checks');
-const EXPECTED_ASSERTIONS = 4251;
+const EXPECTED_ASSERTIONS = 4261;
 
 let file;
 try {
@@ -215,7 +215,7 @@ t('v18.0: the app script asks Babel for the react preset only', S.split('type="t
 {
   const { spawnSync } = require('child_process');
   const callSpans = [];
-  const callRe = /\b(?:downloadBlob|exportAs(?:Md|Txt))\s*\(/g;
+  const callRe = /\b(?:downloadBlob|exportAs(?:Md|Txt)|nclexProDownload(?:Json|FlashcardsJson))\s*\(/g;
   let cm;
   while ((cm = callRe.exec(S)) !== null) {
     const before = S.slice(Math.max(0, cm.index - 12), cm.index);
@@ -2614,7 +2614,8 @@ section('v15.14 — tier 3');
   t('callGemini takes an options object', S.includes('async function callGemini(apiKey,model,parts,opts={}){'));
   // v17.9: the NCLEX to Anki image reader adds one options-object call site (13 -> 14).
   // v19.2: Import to Gizmo adds one options-object call site (14 -> 15).
-  t('no positional call site survives the migration, including source-owned wrappers', !S.includes('],true,') && [...S.matchAll(/\b(?:ownedCallGemini|callGemini)\(/g)].length === 15);
+  // v24.0: Course Analyzer routes through callGemini instead of raw geminiRequest (15 -> 16).
+  t('no positional call site survives the migration, including source-owned wrappers', !S.includes('],true,') && [...S.matchAll(/\b(?:ownedCallGemini|callGemini)\(/g)].length === 16);
   t('a missed migration fails loudly instead of binding a boolean to opts',
     S.includes("throw new Error('callGemini: pass an options object"));
   t('the inert useThinking parameter is gone from the signature and every call site',
@@ -2648,7 +2649,7 @@ section('v15.14 — tier 3');
     S.includes('const W=Math.max(1,Math.ceil(Math.max(qText.length,aText.length)/MAX_WIN));') &&
     !S.includes('NCLEX_AI_PAIR_PROMPT+qText.slice(0,12000)'));
   t('windows are merged by question number, keeping the fuller record at a seam',
-    S.includes('byNum.set(row.number,row);'));
+    S.includes('byNum.set(mapKey,row);'));
   // T3.7 — narrow by design. The value is connect-src; the omissions are the point.
   t('a CSP is present and pins where the page can send data',
     S.includes("connect-src 'self' blob: data: https://generativelanguage.googleapis.com"));
@@ -3030,6 +3031,9 @@ section('v15.14 — clamps, backoff, storage');
 
   section('v23.2 Default Parallel Lanes, NGN Matrix Schema/Normalizer, Topic Progress Bar & Rotation, End-of-Document Red Boxes, & NCLEX Pro Tag Parity');
   await require('./tools/v23-2-updates-tests')(S,t);
+
+  section('v24.0 Production Code-Review Hardening (Transport, Runners, NCLEX Pro Sync, FSRS-7 Parity, UI & Tooling)');
+  await require('./tools/v24-0-production-hardening-tests')(S,t);
 
   console.log('\n════════════════════════════');
   const total = pass + fail;

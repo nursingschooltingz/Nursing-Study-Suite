@@ -17,7 +17,7 @@ module.exports = async function runPhase4RemediationTests(S, t) {
   const utilCode =
     span('const MODEL_SETTINGS_KEY=', 'const ConfigCtx=createContext();') + '\n' +
     span('const STUDY_OUTPUT_POLICY=', 'function formatFactCitation(') + '\n' +
-    span('const SAFETY_SETTINGS=[', 'async function callGemini(') + '\n' +
+    span('const SAFETY_SETTINGS=[', '// PDF text extraction (shared)') + '\n' +
     span('const CARD_IMAGE_RE=', 'function cardMergeFaces(') + '\n' +
     span('const N2A_OK_STYLE=', 'const N2A_MODES=') + '\n' +
     span('function escHtml(', 'const COURSE_ANALYZER_FILE_ROLES=') + '\n' +
@@ -37,8 +37,8 @@ module.exports = async function runPhase4RemediationTests(S, t) {
     span('const CASE_CLINICAL_TOKEN_RE=', '/* ── END CASE STUDY PURE HELPERS ── */');
 
   const U = new Function(
-    'DOMPurify', 'marked', 'window', 'document', 'navigator', 'fetch', 'getExt', 'extractPdfText', 'extractPptxText', 'destroyPdfDoc', 'nclexNewTrack', 'nclexRunSummary', 'parseAndNumberPoints', 'callGemini', 'extractJSON',
-    utilCode + '\nreturn {MODEL_SETTINGS_KEY,saveModelSettings,loadModelSettings,n2aSanitizeStyle,N2A_OK_STYLE,N2A_NO_STYLE,copyText,redactApiSecrets,geminiRequest,i2aFileKey,i2aImagePayload,i2aConvert,i2aEmptyCache,exportAsPdf,caReadSourceFile,caSegmentMaterials,caRunAnalysisWithEnv,nclexRunMainWithEnv,saveGizmoImportPrompt,loadGizmoImportPrompt,GIZMO_DEFAULT_IMPORT_PROMPT,gizmoReadUploadFiles};'
+    'DOMPurify', 'marked', 'window', 'document', 'navigator', 'fetch', 'getExt', 'extractPdfText', 'extractPptxText', 'destroyPdfDoc', 'nclexNewTrack', 'nclexRunSummary', 'parseAndNumberPoints', '_callGeminiUnused', 'extractJSON',
+    utilCode + '\nreturn {MODEL_SETTINGS_KEY,saveModelSettings,loadModelSettings,n2aSanitizeStyle,N2A_OK_STYLE,N2A_NO_STYLE,copyText,redactApiSecrets,geminiRequest,callGemini,i2aFileKey,i2aImagePayload,i2aConvert,i2aEmptyCache,exportAsPdf,caReadSourceFile,caSegmentMaterials,caRunAnalysisWithEnv,nclexRunMainWithEnv,saveGizmoImportPrompt,loadGizmoImportPrompt,GIZMO_DEFAULT_IMPORT_PROMPT,gizmoReadUploadFiles};'
   );
 
   // Build isolated runtime instances for tests
@@ -415,7 +415,7 @@ module.exports = async function runPhase4RemediationTests(S, t) {
       S.includes('useEffect(()=>{setCopiedChunks(new Set());},[pagesPerChunk,cardsPerPage]);') &&
       S.includes('<ToolBoundary name="Fact Inspector">') &&
       S.includes('<ToolBoundary name="Study settings"><ConfigSidebar onClose={closeSettings} activeTool={activeTool}/></ToolBoundary>') &&
-      S.includes('onChange={e=>cfg.setApiKey(e.target.value.trim())}') &&
+      S.includes('const clean=String(val||\'\').trim();if(clean!==cfg.apiKey)cfg.setApiKey(clean);') &&
       S.includes("document.querySelector('[role=\"dialog\"][aria-modal=\"true\"]')"));
   }
 

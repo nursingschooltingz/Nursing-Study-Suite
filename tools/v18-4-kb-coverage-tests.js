@@ -156,7 +156,7 @@ module.exports=async function run(S,t){
     const packet=A.kbForAnki(V.kbFactView(kb,{boxTableFirst:true}));
     t('v18.4: the Anki packet lists box and table facts first',packet.indexOf('FACT fact-3 ')<packet.indexOf('FACT fact-1 ')&&packet.indexOf('FACT fact-5 ')<packet.indexOf('FACT fact-1 '));
     t('v18.4: Anki and the NCLEX Generator ask for the ordered view at their call sites',
-      S.includes('const allTxt=kbForAnki(kbFactView(K.knowledgeBase,{boxTableFirst:true}));')&&S.includes('const factView=kbFactView(K.knowledgeBase,{boxTableFirst:true});\n      const pool=ngBuildFactPool(factView,')&&S.includes("kbForNCLEX(factView,{tiers:kbTiers,conditionQuery:kbConditionFilter})"));
+      S.includes('const allTxt=kbForAnki(kbFactView(K.knowledgeBase,{boxTableFirst:true}));')&&S.includes('const factView=kbFactView(K.knowledgeBase,{boxTableFirst:true});\n      pool=ngBuildFactPool(factView,')&&S.includes("kbForNCLEX(factView,{tiers:kbTiers,conditionQuery:kbConditionFilter})"));
   }
 
   // ── Step 1.4: every consumer sees medication, diagnostic and scoring-tool facts ──
@@ -170,7 +170,7 @@ module.exports=async function run(S,t){
     t('v18.4: consumer — the fact index (inspector, chip count, NCLEX known IDs) resolves entry facts',[med,dx,tool].every(f=>index.get(f.id).fact===f)&&index.get(med.id).condition.name==='Mannitol');
     const md=R.renderKBMarkdown(view);
     t('v18.4: consumer — the Study view renders entry facts under a heading naming the kind',[med,dx,tool].every(f=>md.includes(f.text))&&md.includes('## Mannitol (medication)')&&S.includes('const buildExportMd=()=>renderKBMarkdown(view,'));
-    t('v18.4: consumer — the Knowledge Base browser lists entries and selection accepts them',S.includes('{view.conditions.map(c=><button key={c.id} className="kb-condition"')&&S.includes('const conds=kbFactView(K.knowledgeBase).conditions;'));
+    t('v18.4: consumer — the Knowledge Base browser lists entries and selection accepts them',S.includes('{view.conditions.map(c=><button key={c.id} className="kb-condition"')&&S.includes('const conds=view.conditions;'));
     t('v18.4: consumer — the Anki packet carries medication, diagnostic and scoring-tool facts',hasAll(A.kbForAnki(V.kbFactView(kb,{boxTableFirst:true})))&&A.kbForAnki(view).includes('=== CONDITION: Mannitol ===')&&A.kbUsableFactCount(view)>A.kbUsableFactCount(kb));
     const snap=ankiSourceSnapshot(view);
     t('v18.4: consumer — the Anki source snapshot (coverage and source checks) knows entry facts',[med,dx,tool].every(f=>!!snap.byId[f.id])&&S.includes('snapshot=ankiSourceSnapshot(kbFactView(sourceKB))')&&S.includes('const kbView=useMemo(()=>kbFactView(K.knowledgeBase),[K.knowledgeBase]);')&&S.includes('ankiSourceSnapshot(kbView)'));

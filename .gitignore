@@ -76,6 +76,11 @@ apikey*.txt
 node_modules/
 package-lock.json
 npm-debug.log*
+.wrangler/
+.dev.vars
+cloudflare-app/.wrangler/
+cloudflare-app/.vault_build/
+cloudflare-app/wrangler.local.jsonc
 
 # ── OS / editor cruft ─────────────────────────────────────────────────
 Thumbs.db

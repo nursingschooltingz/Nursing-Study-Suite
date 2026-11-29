@@ -317,7 +317,9 @@ module.exports = function runV190PointAnchorTests(S, t) {
   t('M10: paParseTiers rejects rule-only tier sections, paMergeTopics merges H2 topic headings, and PriorityAnalyzer counts kbFactView facts',
     ruleOnlyTiers === null &&
     mergedH2 === '## Heart Failure\n- Watch weight\n- Check lungs' &&
-    S.includes('kbUsableFactCount(kbFactView(K.knowledgeBase))} facts ready'));
+    S.includes('const paFactView=useMemo(()=>kbFactView(K.knowledgeBase),[K.knowledgeBase]);') &&
+    S.includes('const paReadyFacts=useMemo(()=>kbUsableFactCount(paFactView),[paFactView]);') &&
+    S.includes('${paReadyFacts} facts ready'));
 
   const accSeen = new Set(), accAll = [];
   H.nclexAccumulate(accSeen, accAll, [{ question_number: 1, question: 'What is the priority action for this client?', correct_answer: '', rationale: 'No answer for this question was found on the answer pages.', answer_unmatched: true }], {});
@@ -500,7 +502,7 @@ module.exports = function runV190PointAnchorTests(S, t) {
     S.includes('if(slots.some(t=>String(t||\'\').trim())){const partialMerged=paMergeSynthesis(slots);owned_setOutput(partialMerged.text);owned_setParsedTiers(partialMerged.tiers);gotOutput=true;}') &&
     S.includes("for(const f of ordered){if(ac.signal.aborted)throw new DOMException('Aborted','AbortError');prepared.push({name:f.name,key:await i2aFileKey(f),payload:()=>i2aImagePayload(f)});}") &&
     S.includes('disabled={busy||reading}>⬆ Load transcripts</button>') &&
-    S.includes("{((busy&&mode==='images')||(reading&&mode==='export'))&&<button className=\"btn-danger\" onClick={()=>abortRef.current?.abort()}>Cancel</button>}") &&
+    S.includes("{((busy&&mode==='images')||(reading&&mode==='export'))&&<button className=\"btn-danger\" onClick={()=>(mode==='images'?imagesAbortRef:exportAbortRef).current?.abort()}>Cancel</button>}") &&
     S.includes("const h=activeTool==='priority'?cfg.forTool('priorityHarvest'):null;"));
 
   // 18. Phase 10: kbExtractPointAnchors newline normalization, importJSON abortRef decoupling, paParseTiers bold/italicized Audit footer, nclexAccumulate unmatched/conditions fill, n2aStripSources trailing period, and x2aSplitRationale/x2aBuildCard inline marks & unmatched trailer

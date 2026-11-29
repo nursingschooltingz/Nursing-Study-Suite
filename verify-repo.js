@@ -158,53 +158,63 @@ function astFreeVarCheck(source, Babel) {
     const startLine = source.slice(0, m.index).split('\n').length;
     blocks.push({ isBabel: /text\/babel/.test(attrs), startLine, code: m[2] });
   }
-  let fullCode = '';
-  const lineOffsets = [];
-  let curLine = 1;
-  for (const b of blocks) {
-    const transformed = b.isBabel
+  // v24.0: check each inline <script> block sequentially in browser execution order:
+  // - Top-level synchronous reads (<top>) must resolve in the current or an EARLIER block (prevents cross-block TDZ).
+  // - Deferred references inside function/arrow/method bodies may also resolve against top-level bindings declared in later blocks (shared global script env).
+  const compiledBlocks = blocks.map(b => {
+    const code = b.isBabel
       ? Babel.transform(b.code, { ...BROWSER_BABEL_OPTIONS, retainLines: true }).code
       : b.code;
-    const lines = transformed.split('\n').length;
-    lineOffsets.push({ startCombined: curLine, startHtml: b.startLine, lines });
-    fullCode += transformed + '\n';
-    curLine += lines;
-  }
-  const mapLine = l => {
-    for (let i = lineOffsets.length - 1; i >= 0; i--) {
-      if (l >= lineOffsets[i].startCombined) return lineOffsets[i].startHtml + (l - lineOffsets[i].startCombined);
-    }
-    return l;
-  };
+    const declared = new Set();
+    Babel.transform(code, {
+      plugins: [() => ({ visitor: { Program(p) { for (const name of Object.keys(p.scope.bindings)) declared.add(name); } } })],
+      code: false, ast: false,
+    });
+    return { ...b, code, declared };
+  });
+  const allTopBindings = new Set(AST_KNOWN_GLOBALS);
+  for (const b of compiledBlocks) for (const name of b.declared) allTopBindings.add(name);
+
   const undeclared = [];
-  const plugin = () => ({
-    visitor: {
-      Program: {
-        exit(p) {
-          p.traverse({
-            ReferencedIdentifier(idPath) {
-              const name = idPath.node.name;
-              if (AST_KNOWN_GLOBALS.has(name) || idPath.scope.hasBinding(name)) return;
-              if (idPath.parent.type === 'UnaryExpression' && idPath.parent.operator === 'typeof') return;
-              let fnName = '<top>';
-              let cur = idPath.parentPath;
-              while (cur) {
-                if (cur.node.type === 'FunctionDeclaration' && cur.node.id) { fnName = cur.node.id.name; break; }
-                if ((cur.node.type === 'FunctionExpression' || cur.node.type === 'ArrowFunctionExpression') &&
-                    cur.parent.type === 'VariableDeclarator' && cur.parent.id.type === 'Identifier') {
-                  fnName = cur.parent.id.name; break;
+  const declaredSoFar = new Set(AST_KNOWN_GLOBALS);
+  for (const b of compiledBlocks) {
+    const plugin = () => ({
+      visitor: {
+        Program: {
+          exit(p) {
+            p.traverse({
+              ReferencedIdentifier(idPath) {
+                const name = idPath.node.name;
+                if (idPath.scope.hasBinding(name)) return;
+                if (idPath.parent.type === 'UnaryExpression' && idPath.parent.operator === 'typeof') return;
+                let fnName = '<top>';
+                let inFunction = false;
+                let cur = idPath.parentPath;
+                while (cur) {
+                  if (cur.node.type === 'FunctionDeclaration' || cur.node.type === 'FunctionExpression' || cur.node.type === 'ArrowFunctionExpression' || cur.node.type === 'ClassMethod' || cur.node.type === 'ObjectMethod') {
+                    inFunction = true;
+                    if (fnName === '<top>') {
+                      if (cur.node.type === 'FunctionDeclaration' && cur.node.id) fnName = cur.node.id.name;
+                      else if ((cur.node.type === 'FunctionExpression' || cur.node.type === 'ArrowFunctionExpression') &&
+                          cur.parent.type === 'VariableDeclarator' && cur.parent.id.type === 'Identifier') fnName = cur.parent.id.name;
+                      else if ((cur.node.type === 'ClassMethod' || cur.node.type === 'ObjectMethod') && cur.node.key && cur.node.key.name) fnName = cur.node.key.name;
+                      else fnName = '<fn>';
+                    }
+                  }
+                  cur = cur.parentPath;
                 }
-                cur = cur.parentPath;
-              }
-              const line = idPath.node.loc ? mapLine(idPath.node.loc.start.line) : 0;
-              undeclared.push({ name, line, fn: fnName });
-            },
-          });
+                if (inFunction ? allTopBindings.has(name) : declaredSoFar.has(name)) return;
+                const line = idPath.node.loc ? (b.startLine + idPath.node.loc.start.line - 1) : b.startLine;
+                undeclared.push({ name, line, fn: fnName });
+              },
+            });
+          },
         },
       },
-    },
-  });
-  Babel.transform(fullCode, { plugins: [plugin], code: false, ast: false });
+    });
+    Babel.transform(b.code, { plugins: [plugin], code: false, ast: false });
+    for (const name of b.declared) declaredSoFar.add(name);
+  }
   if (undeclared.length) {
     const summary = undeclared.slice(0, 12).map(u => `${u.name} (L${u.line} in ${u.fn})`).join(', ');
     throw new Error('AST free-identifier check found ' + undeclared.length + ' undeclared reference(s): ' + summary);
@@ -306,6 +316,32 @@ function bootSmoke(code, source) {
           walk(React.createElement(fn, {}));
         }
         walk(React.createElement(ConfigSidebar, { onClose: () => {}, activeTool: 'knowledge' }));
+        // v24.0: also smoke-render non-empty clinical fixtures so populated render branches cannot ship broken.
+        if (typeof CaseRenderer === 'function') {
+          walk(React.createElement(CaseRenderer, {
+            caseStudy: {
+              title: 'Smoke Case', condition: 'Heart Failure', difficulty: 'exam',
+              patient: { age: 65, sex: 'F', background: 'Admitted with dyspnea.' },
+              stages: [{
+                stageNumber: 1, title: 'Arrival', narrative: 'SpO2 89%.',
+                data: [{ label: 'SpO2', value: '89%', supportType: 'direct', factIds: ['fact-1'] }],
+                questions: [
+                  { type: 'Bowtie', stem: 'Complete bowtie', options: [{ label: 'A1', group: 'actions', text: 'O2' }, { label: 'C1', group: 'condition', text: 'HF' }, { label: 'P1', group: 'parameters', text: 'SpO2' }], correctAnswers: ['A1', 'C1', 'P1'], rationales: [{ option: 'A1', text: 'O2 helps.', factIds: ['fact-1'] }] },
+                  { type: 'Matrix', stem: 'Matrix', matrix: { mode: 'single', columns: [{ id: 'c1', label: 'Indicated' }], rows: [{ id: 'r1', text: 'Furosemide' }] }, correctAnswers: ['r1:c1'], rationales: [] },
+                  { type: 'Cloze', stem: 'Expect {{D1}}.', options: [{ label: 'A', group: 'D1', text: 'crackles' }], correctAnswers: ['A'], rationales: [] },
+                  { type: 'Trend', stem: 'Trend', trendTable: { timepoints: ['0800', '1000'], rows: [{ label: 'HR', values: ['90', '118'], factIds: ['fact-1'] }] }, options: [{ label: 'A', text: 'Notify' }], correctAnswers: ['A'], rationales: [] },
+                ],
+              }],
+              debrief: { priorityProblem: 'Fluid overload', keyDecisions: ['Give O2'], notes: 'Monitor K+.' },
+            },
+          }));
+        }
+        if (typeof KbPointAuditBanner === 'function') {
+          walk(React.createElement(KbPointAuditBanner, { pointAudit: { numberedPoints: [{ id: 'P1', text: 'Loop diuretic' }], uncoveredPoints: [], flaggedFacts: [], bleedSuspectPoints: [], countsByPoint: { P1: 2 }, maxCount: 2, medianCount: 2, bleedCutoff: 4 } }));
+        }
+        if (typeof KbTrapAuditBanner === 'function') {
+          walk(React.createElement(KbTrapAuditBanner, { trapAudit: { gapCount: 0, coveredConditionCount: 1, conditionCount: 1, trapFactCount: 2, unpairedConditions: [], missingSlopeConditions: [], missingHoldMonitorConditions: [], missingNeverClickConditions: [] } }));
+        }
       } finally {
         for (let i = saved.length - 1; i >= 0; i--) saved[i][0]._currentValue = saved[i][1];
       }

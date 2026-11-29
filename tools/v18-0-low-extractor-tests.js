@@ -95,10 +95,11 @@ module.exports=async function run(S,t){
   const extractor=span(S,'function NCLEXExtractor(){','/* ── NCLEX TO ANKI UI ── */');
   const toAnki=span(S,'function NCLEXToAnki(){','// ──── TOOL: NCLEX Question Generator ────');
   const cleanup='useEffect(()=>()=>{abortRef.current?.abort();abortRef.current=null;},[]);';
+  const toAnkiCleanup='useEffect(()=>()=>{exportAbortRef.current?.abort();exportAbortRef.current=null;imagesAbortRef.current?.abort();imagesAbortRef.current=null;},[]);';
   t('L22: NCLEX Extractor and NCLEX to Anki abort the active run on unmount, and the extractor disables a file\u2019s \u00d7 mid-run',
     extractor.split(cleanup).length===2&&extractor.indexOf(cleanup)>extractor.indexOf('const abortRef=useRef(null);')&&
-    toAnki.split(cleanup).length===2&&toAnki.indexOf(cleanup)>toAnki.indexOf('const abortRef=useRef(null),')&&
-    extractor.includes("aria-label={'Remove PDF '+f.name} disabled={isProcessing} onClick=")&&toAnki.includes("aria-label={'Remove '+f.name} disabled={busy}"));
+    toAnki.split(toAnkiCleanup).length===2&&toAnki.indexOf(toAnkiCleanup)>toAnki.indexOf('const exportAbortRef=useRef(null),imagesAbortRef=useRef(null),')&&
+    extractor.includes("aria-label={'Remove PDF '+f.name} disabled={isProcessing} onClick=")&&toAnki.includes("aria-label={'Remove '+f.name} disabled={busy||reading}"));
 
   /* ── L24: hard line breaks between printed choices ── */
   const toMd=filtered=>new Function('filtered','nclexSplitStemOptions','runSummary','nclexSummaryLine',span(S,'function nclexFormatExportMd(','\n  return out;\n}')+'\n  return out;\n};return nclexFormatExportMd(filtered,runSummary);')(filtered,P,null,()=>'');

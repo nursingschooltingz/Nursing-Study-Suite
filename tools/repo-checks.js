@@ -236,6 +236,7 @@ function parseMeasurementArgs(argv, kind) {
   if (!['low', 'medium', 'high', 'xhigh'].includes(config.level)) throw new Error('--level must be low, medium, high, or xhigh');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(config.model)) throw new Error('Invalid model ID');
   if (config.level === 'xhigh' && /argon/i.test(config.model)) throw new Error('Argon does not accept --level xhigh; use low, medium, or high');
+  if (config.level === 'xhigh' && /carbon/i.test(config.model)) throw new Error('Carbon does not accept --level xhigh; use low, medium, or high');
   if (config.level === 'xhigh' && !/(?:hydrogen|neon)/i.test(config.model)) config.level = 'high';
   if (config.dryRun && config.live) throw new Error('Choose --dry-run or --live, not both');
   if (config.appProfile && (seen.has('--model') || seen.has('--level'))) throw new Error('--app-profile cannot be combined with --model or --level');

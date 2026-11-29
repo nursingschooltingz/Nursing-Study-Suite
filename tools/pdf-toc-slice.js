@@ -11,7 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
-const { resolveSuiteFile } = require('./repo-checks');
+const { resolveSuiteFile, extractSpan } = require('./repo-checks');
 
 const MAX_PDF_FILE_BYTES = 150 * 1024 * 1024;
 const MAX_PDF_META_STREAM_BYTES = 32 * 1024 * 1024;
@@ -32,13 +32,9 @@ const FALLBACK_SCAN_OVERLAP_BYTES = 64;
 let _cachedTocHelpers = null;
 function loadSuiteTocHelpers() {
   const src = fs.readFileSync(resolveSuiteFile({ rootDir: path.resolve(__dirname, '..') }), 'utf8');
-  const startAnchor = 'function kbMergePageRanges(';
-  const endAnchor = '\nfunction kbFormatTocSlicePlanMd(';
-  const a = src.indexOf(startAnchor);
-  const b = a >= 0 ? src.indexOf(endAnchor, a + startAnchor.length) : -1;
-  if (a < 0 || b <= a) throw new Error('Suite TOC helper extraction anchor missing');
+  const slice = extractSpan(src, 'function kbMergePageRanges(', '\nfunction kbFormatTocSlicePlanMd(');
   return new Function(
-    '"use strict";\n' + src.slice(a, b) + '\nreturn {\n' +
+    '"use strict";\n' + slice + '\nreturn {\n' +
     '  mergePageRanges: kbMergePageRanges,\n' +
     '  formatPageRanges: kbFormatPageRanges,\n' +
     '  countPagesInRanges: kbCountPagesInRanges,\n' +
@@ -595,12 +591,15 @@ class PdfReader {
           const off = Number(w2);
           if (Number.isFinite(onum) && Number.isFinite(off)) pairs.push({ onum, off: first + off, idx: i });
         }
-        for (let i = 0; i < pairs.length; i++) {
-          const endOff = i + 1 < pairs.length ? pairs[i + 1].off : data.length;
-          const objCur = new PdfCursor(data, pairs[i].off, endOff);
+        // v24.0: sort /ObjStm pairs by byte offset before slicing so out-of-order object streams compute accurate end offsets.
+        const sortedPairs = pairs.slice().sort((a, b) => a.off - b.off);
+        for (let i = 0; i < sortedPairs.length; i++) {
+          const endOff = i + 1 < sortedPairs.length ? sortedPairs[i + 1].off : data.length;
+          if (sortedPairs[i].off < first || sortedPairs[i].off > endOff || endOff > data.length) continue;
+          const objCur = new PdfCursor(data, sortedPairs[i].off, endOff);
           const val = objCur.readObject(false);
-          map.set(pairs[i].idx, { onum: pairs[i].onum, val });
-          map.set('obj:' + pairs[i].onum, val);
+          map.set(sortedPairs[i].idx, { onum: sortedPairs[i].onum, val });
+          map.set('obj:' + sortedPairs[i].onum, val);
         }
       }
       this.stmCache.set(stmObjNum, map);
@@ -828,10 +827,13 @@ function readOutlineItems(reader, firstRef, pageObjToPageNum, namedDests, numPag
 }
 
 function inspectPdfTocBuffer(buf, fileName = 'textbook.pdf') {
-  if (!buf || buf.length < 8 || buf.slice(0, 5).toString('latin1') !== '%PDF-') {
+  // v24.0: PDF 1.7 allows %PDF- header anywhere within the first 1024 bytes (e.g. BOM or leading preamble).
+  const hdrIdx = buf && buf.length >= 8 ? buf.subarray(0, Math.min(buf.length, 1024)).indexOf('%PDF-') : -1;
+  if (hdrIdx < 0) {
     throw new Error('Not a valid PDF file: ' + fileName);
   }
-  const reader = new PdfReader(buf);
+  const pdfBuf = hdrIdx > 0 ? buf.subarray(hdrIdx) : buf;
+  const reader = new PdfReader(pdfBuf);
   const catalogObj = reader.rootRef ? reader.deref(reader.rootRef) : null;
   const catalogDict = (catalogObj && catalogObj.dict) || null;
   const { pageObjToPageNum, numPages } = buildPageMap(reader, catalogDict);
