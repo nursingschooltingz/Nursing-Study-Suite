@@ -7,6 +7,7 @@
 // v21.10 (Phase 5 M1/M18): pure JS shim injects into a separate plain <script> tag before
 // text/babel (zero Babel size inflation) and intercepts geminiRequest alongside callGemini.
 const fs=require('fs'),http=require('http'),path=require('path');
+const esbuild=require('esbuild');
 const {resolveSuiteFile}=require('./repo-checks');
 const root=path.join(__dirname,'..');
 
@@ -149,11 +150,12 @@ function RemediationProbe(){
 
 function page(config={}){
   let source=fs.readFileSync(resolveSuiteFile({rootDir:root}),'utf8');
-  source=once(source,'      <FactInspectorDrawer/>','      <RemediationProbe/>\n      <FactInspectorDrawer/>');
-  source=once(source,'<script type="text/babel" data-presets="react">','<script>\n'+fixturePlainShim(config)+'\n</script>\n<script type="text/babel" data-presets="react">');
-  source=once(source,'try{if(!window.React)throw new Error(',PROBE_JSX+'\ntry{if(!window.React)throw new Error(');
-  source=once(source,"ReactDOM.createRoot(document.getElementById('root')).render(<BootErrorBoundary><App/></BootErrorBoundary>);",
-    "window.__remediationSeedReady.then(()=>{window.__remediationRoot=ReactDOM.createRoot(document.getElementById('root'));window.__remediationRoot.render(<BootErrorBoundary><App/></BootErrorBoundary>);}).catch(e=>{window.__remediation.errors.push(e.message);window.__latteBootFail?.(e.message);});");
+  const compiledProbe=esbuild.transformSync(PROBE_JSX,{loader:'jsx',jsx:'transform',jsxFactory:'React.createElement',jsxFragment:'React.Fragment',target:'es2022'}).code;
+  source=once(source,'React.createElement(FactInspectorDrawer, null)','React.createElement(RemediationProbe, null), React.createElement(FactInspectorDrawer, null)');
+  source=once(source,'<script id="suite-app">','<script>\n'+fixturePlainShim(config)+'\n</script>\n<script id="suite-app">');
+  source=once(source,'try {\n  if (!window.React) throw new Error(',compiledProbe+'\ntry {\n  if (!window.React) throw new Error(');
+  source=once(source,'ReactDOM.createRoot(document.getElementById("root")).render(/* @__PURE__ */ React.createElement(BootErrorBoundary, null, /* @__PURE__ */ React.createElement(App, null)));',
+    'window.__remediationSeedReady.then(()=>{window.__remediationRoot=ReactDOM.createRoot(document.getElementById("root"));window.__remediationRoot.render(React.createElement(BootErrorBoundary, null, React.createElement(App, null)));}).catch(e=>{window.__remediation.errors.push(e.message);window.__latteBootFail?.(e.message);});');
   return source;
 }
 

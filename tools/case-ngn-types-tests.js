@@ -444,8 +444,9 @@ module.exports = async function runCaseNgnTypesTests(S, t) {
       else if (n.props && n.props.children !== undefined) walk(n.props.children);
     })(vdom);
 
-    t('v21.7 (Sub-500 KB Babel ceiling & CaseRenderer NGN widget smoke): keeps text/babel < 500,000 chars and renders interactive Bowtie buttons, Matrix inputs/tables, Cloze <select> menus, and Trend flowsheets with revealed keys cleanly',
-      babelScript.length < MAX_BABEL_SCRIPT_CHARS &&
+    t('v21.7 (Precompiled #suite-app & CaseRenderer NGN widget smoke): eliminates runtime Babel and renders interactive Bowtie buttons, Matrix inputs/tables, Cloze <select> menus, and Trend flowsheets with revealed keys cleanly',
+      !S.includes('type="text/babel"') &&
+      babelScript.length > 50000 &&
       tags.has('table') &&
       tags.has('select') &&
       tags.has('input') &&

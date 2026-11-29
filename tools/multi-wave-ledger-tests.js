@@ -6,11 +6,11 @@ const { extractSpan } = require('./repo-checks');
 module.exports = async function runMultiWaveLedgerTests(S, t) {
   // Execute the entire live plain <script> block in an isolated vm context so every helper
   // and orchestrator runs against real shipped code without copied fixtures.
-  const babelStart = S.indexOf('<script type="text/babel"');
-  if (babelStart < 0) throw new Error('v22.4 tests: missing text/babel block');
+  const babelStart = S.indexOf('<script id="suite-app">');
+  if (babelStart < 0) throw new Error('v22.4 tests: missing #suite-app block');
   const headSource = S.slice(0, babelStart);
-  const inlineBlocks = [...headSource.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-  if (inlineBlocks.length < 3) throw new Error('v22.4 tests: expected >= 3 plain script blocks');
+  const inlineBlocks = [...headSource.matchAll(/^<script(?:\s+id="suite-(?:boot|core)")?>([\s\S]*?)^<\/script>/gm)].map(m => m[1]);
+  if (inlineBlocks.length < 2) throw new Error('v22.4 tests: expected >= 2 plain script blocks');
 
   const noop = () => {};
   const makeMockStorage = () => {

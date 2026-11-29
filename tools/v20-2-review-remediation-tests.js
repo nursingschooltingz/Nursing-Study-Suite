@@ -902,7 +902,7 @@ module.exports = async function runV202ReviewRemediationTests(S, t) {
       }
     };
     const PRINT = load(
-      span('function escHtml(s){', '\n</script>\n<script type="text/babel"'),
+      span('function escHtml(s){', '\n</script>\n<script id="suite-app">'),
       ['printViaIframe', 'exportAsPdf'],
       {
         mdToSafeHtml: s => '<p>' + s + '</p>',
@@ -934,7 +934,7 @@ module.exports = async function runV202ReviewRemediationTests(S, t) {
 
   // ── Phase 8: Native plain <script> split for core ES2020 utilities & lazy mounting of unvisited tabs ──
   {
-    const babelTag = '<script type="text/babel" data-presets="react">';
+    const babelTag = '<script id="suite-app">';
     const babelIdx = S.indexOf(babelTag);
     const plainGemIdx = S.indexOf('async function geminiRequest(');
     const plainExportIdx = S.indexOf('function exportAsPdf(');

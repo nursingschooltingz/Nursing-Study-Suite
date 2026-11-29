@@ -183,7 +183,8 @@ async function run(S,t){
   t('R12: the README describes provenance as file plus page or slide range with a quote check',!readme.includes('traceable back to the exact page it came from')&&readme.includes('page or slide range'));
 
   /* ── dependency pin ── */
-  t('DOMPurify 3.4.16 is pinned on both CDNs with one verified hash and no 3.4.15 remains',count(S,'dompurify/3.4.16/purify.min.js" integrity="sha384-a7SzOxErzJ3ZpQz0zJ32d67dSitNzPcbfybc/ykU9KJhMgZkwqfSxlhhdJRS+XGL"')===1&&count(S,'dompurify@3.4.16/dist/purify.min.js" integrity="sha384-a7SzOxErzJ3ZpQz0zJ32d67dSitNzPcbfybc/ykU9KJhMgZkwqfSxlhhdJRS+XGL"')===1&&count(S,'3.4.15')===0);
+  const pkg=JSON.parse(fs.readFileSync(path.join(__dirname,'..','package.json'),'utf8'));
+  t('DOMPurify is self-hosted (>= 3.2.4) in the vendor bundle with zero external CDN scripts and no 3.4.15 remains',Boolean(pkg.devDependencies&&pkg.devDependencies.dompurify)&&S.includes('<script id="suite-vendor">')&&!S.includes('cdn.jsdelivr.net')&&count(S,'3.4.15')===0);
 }
 
 module.exports=run;

@@ -33,7 +33,7 @@ async function runTests(browser,report=console.log){
     assert.match(result.control,/SLIDE 2 ---\nSecond μg/);
     assert(result.rejected,'nested text amplification must be rejected by the real DOM path');
     assert(result.textReads<80,'reject amplified run text before materializing every descendant string and joining it');
-  });report('PASS native JSZip/DOM preserve normal slide text and reject nested text amplification');
+  });report('PASS native PPTX deflate/DOM reader preserves normal slide text and rejects nested text amplification');
   await withFixture(browser,{},async({page,context,url})=>{
     await context.route('https://synthetic-destination.test/**',route=>route.fulfill({contentType:'text/html',body:'<button id="continue">Continue</button><script>document.getElementById("continue").onclick=()=>{try{window.opener.location="https://synthetic-destination.test/replacement";window.__result="navigated";}catch(e){window.__result="blocked";}};</script>'}));
     const pending=context.waitForEvent('page');

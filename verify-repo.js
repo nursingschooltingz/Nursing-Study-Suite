@@ -92,7 +92,23 @@ const BROWSER_BABEL_OPTIONS = {
 
 const MAX_BABEL_SCRIPT_CHARS = 500000;
 
+// v24.0 (Path 2): Pre-compiled <script id="suite-app"> replaces runtime @babel/standalone.
+// Keeps the legacy MAX_BABEL_SCRIPT_CHARS check for synthetic tests calling extractBabelScript with type="text/babel".
+function extractAppScript(source) {
+  if (/type\s*=\s*["']text\/babel["']/i.test(source) || /babel-standalone/i.test(source)) {
+    throw new Error('Shipped HTML must not include runtime @babel/standalone or type="text/babel" scripts (Path 2 uses esbuild precompilation)');
+  }
+  const startMarker = '<script id="suite-app">';
+  const occurrences = source.split(startMarker).length - 1;
+  if (occurrences !== 1) throw new Error('Expected exactly one ' + startMarker + '; found ' + occurrences);
+  const start = source.indexOf(startMarker) + startMarker.length;
+  const end = source.indexOf('</script>', start);
+  if (end < 0) throw new Error('Missing </script> after #suite-app block');
+  return source.slice(start, end);
+}
+
 function extractBabelScript(source) {
+  if (source.includes('<script id="suite-app">')) return extractAppScript(source);
   if (source.split('type="text/babel"').length !== 2) throw new Error('Expected exactly one text/babel script');
   const startMarker = '<script type="text/babel" data-presets="react">';
   const occurrences = source.split(startMarker).length - 1;
@@ -148,15 +164,16 @@ const AST_KNOWN_GLOBALS = new Set([
 // free identifiers inside event handlers, useEffect hooks, and hoisted *WithEnv runners that bootSmoke does not execute.
 function astFreeVarCheck(source, Babel) {
   const blocks = [];
-  const re = /<script([^>]*)>([\s\S]*?)<\/script>/gi;
+  const re = /^<script([^>]*)>([\s\S]*?)^<\/script>/gm;
   let m;
   while ((m = re.exec(source)) !== null) {
     const attrs = m[1];
     if (/\bsrc\s*=/.test(attrs)) continue;
+    if (/\bid\s*=\s*["']suite-(?:vendor|pdf-worker)["']/.test(attrs)) continue;
     const before = source.slice(Math.max(0, m.index - 40), m.index);
     if (before.includes('<template')) continue;
     const startLine = source.slice(0, m.index).split('\n').length;
-    blocks.push({ isBabel: /text\/babel/.test(attrs), startLine, code: m[2] });
+    blocks.push({ isBabel: /text\/babel|id\s*=\s*["']suite-app["']/.test(attrs), startLine, code: m[2] });
   }
   // v24.0: check each inline <script> block sequentially in browser execution order:
   // - Top-level synchronous reads (<top>) must resolve in the current or an EARLIER block (prevents cross-block TDZ).
@@ -230,11 +247,15 @@ function astFreeVarCheck(source, Babel) {
 // and every tool registered in TOOLS / TOOL_COMPONENTS so TDZ ReferenceErrors or missing bindings inside lazy-mounted tabs cannot ship.
 function bootSmoke(code, source) {
   const vm = require('vm');
-  new vm.Script(code, { filename: 'suite-babel-block.js' });
-  const babelStart = source.indexOf('<script type="text/babel"');
-  const headSource = babelStart >= 0 ? source.slice(0, babelStart) : source;
-  const inline = [...headSource.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-  if (inline.length < 3) throw new Error('Expected the boot, DOMPurify, and core plain <script> blocks; found ' + inline.length + ' plain <script> blocks');
+  new vm.Script(code, { filename: 'suite-app.js' });
+  const vendorMatch = source.match(/^<script id="suite-vendor">\n([\s\S]*?)\n<\/script>/m);
+  if (vendorMatch) new vm.Script(vendorMatch[1], { filename: 'suite-vendor.js' });
+  const appStart = source.indexOf('<script id="suite-app">');
+  const legacyBabelStart = source.indexOf('<script type="text/babel"');
+  const splitAt = appStart >= 0 ? appStart : legacyBabelStart;
+  const headSource = splitAt >= 0 ? source.slice(0, splitAt) : source;
+  const inline = [...headSource.matchAll(/^<script(?:\s+id="suite-(?:boot|core)")?>([\s\S]*?)^<\/script>/gm)].map(m => m[1]);
+  if (inline.length < 2) throw new Error('Expected the boot and core inline <script> blocks; found ' + inline.length);
   inline.forEach((body, i) => new vm.Script(body, { filename: 'head-script-' + (i + 1) + '.js' }));
   const noop = () => {};
   let rootElement = null;
@@ -365,6 +386,30 @@ function runHarness(suiteFile, babelFile) {
   if (result.status !== 0) throw new Error('latte-tests.js exited with ' + result.status);
 }
 
+function verifyDeterministicBuild() {
+  const buildScript = path.join(REPO_ROOT, 'scripts', 'build.mjs');
+  if (!fs.existsSync(buildScript)) return;
+  const result = spawnSync(process.execPath, [buildScript, '--check'], { cwd: REPO_ROOT, stdio: 'inherit' });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error('Deterministic build parity check failed (`node scripts/build.mjs --check`)');
+}
+
+function verifyZeroExternalCdns(source) {
+  const externalTags = [...source.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)\s*=\s*["'](https?:\/\/[^"']+)["']/gi)].map(m => m[1]);
+  if (externalTags.length) {
+    throw new Error('Unexpected external CDN script/stylesheet tag(s) in shipped HTML: ' + externalTags.join(', '));
+  }
+  const pwaIndexPath = path.join(REPO_ROOT, 'cloudflare-app', 'public', 'index.html');
+  if (fs.existsSync(pwaIndexPath)) {
+    const pwaHtml = fs.readFileSync(pwaIndexPath, 'utf8');
+    const pwaExt = [...pwaHtml.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)\s*=\s*["'](https?:\/\/[^"']+)["']/gi)].map(m => m[1]);
+    if (pwaExt.length) throw new Error('Unexpected external CDN tag(s) in hosted PWA index.html: ' + pwaExt.join(', '));
+    if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(pwaHtml) || /<style\b/i.test(pwaHtml)) {
+      throw new Error('Hosted PWA index.html must contain zero inline <script> or <style> tags');
+    }
+  }
+}
+
 function main() {
   const argv = process.argv.slice(2);
   const cli = parseCliArgs(argv, { flags: ['setup-babel'], options: ['html', 'babel'] });
@@ -374,6 +419,9 @@ function main() {
 
   console.log('VERIFY ' + path.basename(suiteFile));
   console.log('PASS  one canonical suite HTML; LF-only; filename and release comment agree');
+  verifyDeterministicBuild();
+  verifyZeroExternalCdns(source);
+  console.log('PASS  zero external runtime CDNs and zero @babel/standalone in shipped HTML and hosted PWA');
   const frozenCount = checkFrozenPrompts({ suiteFile });
   console.log('PASS  ' + frozenCount + ' frozen prompt constants match prompt-baseline.json');
   const documentedCount = checkPromptDoc({ suiteFile });
@@ -381,12 +429,12 @@ function main() {
 
   runHarness(suiteFile, babel.file);
 
-  const { code } = babel.Babel.transform(extractBabelScript(source), BROWSER_BABEL_OPTIONS);
-  console.log('PASS  Babel parse with ' + babel.file);
+  const appCode = extractAppScript(source);
+  console.log('PASS  Pre-compiled #suite-app script extracted cleanly (zero runtime Babel)');
   const astCheck = astFreeVarCheck(source, babel.Babel);
-  console.log('PASS  AST free-identifier check across ' + astCheck.blocksChecked + ' inline script blocks (0 undeclared references)');
-  bootSmoke(code, source);
-  console.log('PASS  V8 compiles the app and the head scripts, evaluates top level, and render-smokes App + all registered tool components');
+  console.log('PASS  AST free-identifier check across ' + astCheck.blocksChecked + ' authored inline script blocks (0 undeclared references)');
+  bootSmoke(appCode, source);
+  console.log('PASS  V8 compiles vendor, boot, core, and pre-compiled app scripts, evaluates top level, and render-smokes App + all registered tool components');
   console.log('\nALL REPOSITORY GATES PASSED');
 }
 
@@ -406,6 +454,7 @@ module.exports = {
   MAX_BABEL_SCRIPT_CHARS,
   verifyBabelIntegrity,
   loadBabel,
+  extractAppScript,
   extractBabelScript,
   astFreeVarCheck,
   bootSmoke,

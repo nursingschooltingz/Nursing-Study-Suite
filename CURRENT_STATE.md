@@ -1,5 +1,12 @@
 # Current maintainer state
 
+## v24.0 Path 2 ESBuild Dual Output + Option C Encrypted Cloudflare PWA + Production Hardening (2026-11-28)
+
+The canonical standalone offline HTML is `Nursing-Study-Suite v24.0.html` (built deterministically from `src/` via `node scripts/build.mjs`), paired with the strict-CSP minified Cloudflare Workers PWA in `cloudflare-app/`. All 13 frozen prompt constants match `prompt-baseline.json` unchanged.
+- **Modular `src/` + Self-Hosted Runtime (`scripts/build.mjs`).** Eliminates runtime `@babel/standalone`, `'unsafe-eval'`, the 500 KB Babel ceiling, and all external runtime CDNs (`cdnjs.cloudflare.com`, `cdn.jsdelivr.net`). Bundles self-hosted `react@18.3.1`, `react-dom@18.3.1`, `marked@15.0.12`, `dompurify@3.5.0`, and `pdfjs-dist@4.10.38` (>= `4.2.67`, fixing CVE-2024-4367 at the library level while preserving `isEvalSupported: false`).
+- **Option C Dedicated Encrypted Study Suite Cloudflare Worker (`cloudflare-app/`).** Independent Vault v2 passphrase (fail-closed HTTP `503` until initialized via `node scripts/set_passphrase.mjs`), DO SQLite chunked AES-256-GCM encrypted sync for per-KB blobs, Generation Ledger, and non-secret Settings, dynamic pinned CSP, and authenticated `/api/config` for `NCLEX_PRO_ORIGIN`. Gemini API keys remain strictly in `sessionStorage` and are never persisted or uploaded.
+- **P0–P2 Production Hardening & Cross-Repo Wire Parity.** Adds Carbon `thinkingLevel` guards, O(N) SSE parsing, per-hop continuation retries, per-key `store:false` cache scoping, safety-critical Bridge Tier-1 floor, `kbFactView` WeakMap witness caching, O(S) `cdDelta`/`cdInherit` clinicalData compaction, canonical trap tag alignment, null-prototype tombstones, 32 MB gunzip bomb cap, exact `<1e-9` FSRS-7 dual-trace retrievability parity with NCLEX Pro, PUT 401 key-cache eviction, `sessionStorage` redaction, and block-ordered AST + non-empty clinical fixture `bootSmoke`.
+
 ## v23.4 NCLEX Pro Vault v2 E2E Sync Upgrade (2026-11-28)
 
 The canonical application is `Nursing-Study-Suite v23.4.html`. All 13 frozen prompt constants match `prompt-baseline.json` unchanged.

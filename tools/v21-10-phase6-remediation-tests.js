@@ -864,27 +864,13 @@ module.exports = async function runPhase6RemediationTests(S, t) {
       paOk && splitOk && mainOk && ngOk && batchOk);
   }
 
-  // ── 3. H24 Batch 3: Live <head> DOMPurify Fallback Loader & bootFail Latch via vm.runInContext ──
+  // ── 3. H24 Batch 3: Live Self-Hosted DOMPurify Guard & bootFail Latch via vm.runInContext ──
   {
-    const tplMatch = S.match(/<template id="dompurify-fallback"><script src="([^"]+)" integrity="([^"]+)" crossorigin="([^"]+)"><\/script><\/template>/);
-    if (!tplMatch) throw new Error('Phase 6: missing dompurify-fallback template in HTML');
-    const [, fallbackSrc, fallbackSri, fallbackCors] = tplMatch;
-
     const makeHeadEnv = initialDomPurify => {
-      const appendedHead = [], appendedBody = [];
+      const appendedBody = [];
       const rootEl = { id: 'root', innerHTML: 'Loading...' };
-      const byId = new Map([
-        ['root', rootEl],
-        ['dompurify-fallback', {
-          content: {
-            querySelector: sel => sel === 'script' ? {
-              getAttribute: k => ({ src: fallbackSrc, integrity: fallbackSri, crossorigin: fallbackCors }[k] || null),
-            } : null,
-          },
-        }],
-      ]);
+      const byId = new Map([['root', rootEl]]);
       const doc = {
-        head: { appendChild: el => { appendedHead.push(el); return el; } },
         body: {
           appendChild: el => {
             appendedBody.push(el);
@@ -903,7 +889,7 @@ module.exports = async function runPhase6RemediationTests(S, t) {
       const timers = [];
       const win = {
         DOMPurify: initialDomPurify,
-        Babel: {}, React: {}, ReactDOM: {}, marked: {}, pdfjsLib: {},
+        React: {}, ReactDOM: {}, marked: {}, pdfjsLib: {},
         addEventListener() {},
       };
       const env = {
@@ -913,49 +899,38 @@ module.exports = async function runPhase6RemediationTests(S, t) {
         Boolean,
         String,
         setTimeout: fn => { timers.push(fn); return timers.length; },
-        ensureDomPurifyHooks: null,
       };
-      return { env, win, doc, rootEl, appendedHead, appendedBody, timers };
+      return { env, win, doc, rootEl, appendedBody, timers };
     };
 
-    // Scenario A: primary missing -> jsDelivr fallback loads cleanly -> __domPurifyReady resolves true
-    const scA = makeHeadEnv(undefined);
-    let hooksCalled = 0;
-    scA.env.ensureDomPurifyHooks = () => { hooksCalled++; };
-    vm.runInContext(domPurifyScript.code, vm.createContext(scA.env), { filename: 'head-dompurify-A.js' });
-    const fbTagA = scA.appendedHead[0];
-    scA.win.DOMPurify = { sanitize: s => s, isSupported: true };
-    fbTagA.onload();
-    const resA = await scA.win.__domPurifyReady;
+    // Scenario A: valid self-hosted DOMPurify + bundled libraries pass boot with zero halt
+    const scA = makeHeadEnv({ sanitize: s => s, isSupported: true });
+    const ctxA = vm.createContext(scA.env);
+    vm.runInContext(domPurifyScript.code, ctxA, { filename: 'suite-boot-A.js' });
+    const resA = ctxA._hasDomPurify();
 
-    // Scenario B: both CDNs fail -> halt banner latches once and resists late bootFail timeout overwrite
+    // Scenario B: missing DOMPurify -> halt banner latches once and resists late 12s timeout & bootFail overwrite
     const scB = makeHeadEnv(undefined);
     const ctxB = vm.createContext(scB.env);
-    vm.runInContext(domPurifyScript.code, ctxB, { filename: 'head-dompurify-B.js' });
-    vm.runInContext(bootFailScript.code, ctxB, { filename: 'head-bootfail-B.js' });
-    scB.appendedHead[0].onerror();
-    const resB = await scB.win.__domPurifyReady;
+    vm.runInContext(domPurifyScript.code, ctxB, { filename: 'suite-boot-B.js' });
     const rootBeforeTimeout = scB.rootEl.innerHTML;
-    // Simulate late 12s startup timeout firing
     for (const fn of scB.timers) fn();
     scB.win.__latteBootFail('Late secondary error');
 
     // Scenario C: non-callable DOMPurify.sanitize or isSupported:false rejected and halts
     const scC = makeHeadEnv({ sanitize: 'not-a-function', isSupported: true });
     const ctxC = vm.createContext(scC.env);
-    vm.runInContext(domPurifyScript.code, ctxC, { filename: 'head-dompurify-C.js' });
+    vm.runInContext(domPurifyScript.code, ctxC, { filename: 'suite-boot-C.js' });
     const badPrimaryCheck = ctxC._hasDomPurify();
     scC.win.DOMPurify = { sanitize: s => s, isSupported: false };
-    scC.appendedHead[0].onload();
-    const resC = await scC.win.__domPurifyReady;
+    const unsupportedCheck = ctxC._hasDomPurify();
 
-    t('v21.10 Phase 6 (H24 — Live <head> DOMPurify fallback & halt latch): fallback SRI loads cleanly, dual-CDN failure latches halt banner against late timeout, and spoofed/unsupported DOMPurify is rejected',
-      fbTagA && fbTagA.src === fallbackSrc && fbTagA.integrity === fallbackSri && fbTagA.crossOrigin === 'anonymous' &&
-      resA === true && hooksCalled === 1 && !scA.win.__latteBootFailed &&
-      resB === false && scB.win.__latteBootFailed === true &&
+    t('v21.10 Phase 6 (H24 — Live self-hosted DOMPurify guard & halt latch): valid bundled DOMPurify passes boot, missing sanitizer latches halt banner against late timeout, and spoofed/unsupported DOMPurify is rejected',
+      resA === true && !scA.win.__latteBootFailed && scA.appendedBody.length === 0 &&
+      scB.win.__latteBootFailed === true &&
       scB.appendedBody.length === 1 && scB.appendedBody[0].id === 'latte-sanitizer-halt' &&
       scB.rootEl.innerHTML === rootBeforeTimeout &&
-      badPrimaryCheck === false && resC === false && scC.win.__latteBootFailed === true);
+      badPrimaryCheck === false && unsupportedCheck === false && scC.win.__latteBootFailed === true);
   }
 
   // ── 4. H24 Batch 4: Fake-IndexedDB kbOpenDB & kbRunTx Lifecycle ──
@@ -1685,17 +1660,21 @@ module.exports = async function runPhase6RemediationTests(S, t) {
       /too many ZIP entries/i.test(floodErr) &&
       /expansion exceeds/i.test(bombErr));
 
-    // ── 14. v21.11 Option B (M7 — CDN Debloat & Patch Pin Verification): JSZip removed, Babel 7.29.14 + marked 18.2.1 pinned ──
+    // ── 14. v24.0 Path 2 (M7 — Self-Hosted Runtime & Zero External CDNs): JSZip + @babel/standalone + external CDNs removed ──
     const verifierSrc = fs.readFileSync(path.join(rootDir, 'verify-repo.js'), 'utf8');
     const cndDebloatOk =
       !/<script[^>]+jszip/i.test(S) &&
       !/\bJSZip\b/.test(runtimeCode.replace(/\/\/[^\n]*/g, '')) &&
-      S.includes('babel-standalone/7.29.14/babel.min.js') &&
-      S.includes('marked/18.2.1/lib/marked.umd.min.js') &&
-      verifierSrc.includes("const BABEL_VERSION = '7.29.14';") &&
+      !S.includes('babel-standalone') &&
+      !S.includes('cdnjs.cloudflare.com') &&
+      !S.includes('cdn.jsdelivr.net') &&
+      S.includes('<script id="suite-vendor">') &&
+      S.includes('pdfjs-dist 4.10.38') &&
+      verifierSrc.includes('verifyDeterministicBuild') &&
+      verifierSrc.includes('verifyZeroExternalCdns') &&
       verifierSrc.includes("'DecompressionStream'") &&
       !verifierSrc.includes("'JSZip'");
-    t('v21.11 Option B (M7 — CDN debloat & patch pins): JSZip script/references removed, @babel/standalone@7.29.14 and marked@18.2.1 pinned, and verify-repo.js synced',
+    t('v24.0 Path 2 (M7 — Self-hosted runtime & zero external CDNs): JSZip, runtime Babel, and all external CDNs removed; self-hosted vendor bundle + pdfjs-dist 4.10.38 verified',
       cndDebloatOk);
   }
 };

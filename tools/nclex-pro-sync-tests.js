@@ -4,7 +4,7 @@ const { webcrypto } = require('crypto');
 
 module.exports = async function runNclexProSyncTests(S, t) {
   const start = S.indexOf('const NCLEX_PRO_DEFAULT_URL=');
-  const end = S.indexOf('</script>\n<script type="text/babel"', start);
+  const end = S.indexOf('</script>\n<script id="suite-app">', start);
   const helperSrc = S.slice(start, end);
 
   const ngStart = S.indexOf('function ngSplitNumbered(');

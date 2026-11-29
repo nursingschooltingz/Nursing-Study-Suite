@@ -11,9 +11,9 @@ Maintained by one working LPN in an LPN-to-RN bridge program between clinical sh
 ## Hard invariants — explicit approval required to cross them
 
 1. **The 13 prompt constants are byte-frozen.** `KB_EXTRACTION_PROMPT`, `KB_VERIFY_PROMPT`, `ANKI_MASTER_PROMPT`, `NCLEX_INLINE_PROMPT`, `NCLEX_SPLIT_PROMPT`, `NCLEX_AI_PAIR_PROMPT`, `NCLEX_GEN_PROMPT`, `NCLEX_DISTRACTOR_RULES`, `NCLEX_ANCHOR_RULES`, `NCLEX_RATIONALE_RULES`, `NCLEX_COMPLETENESS_RULES`, `GIZMO_DEFAULT_IMPORT_PROMPT`, `GIZMO_CONVERT_PROMPT`. `prompt-baseline.json` enforces their source bytes. Never update the baseline merely to make a failure pass. For an approved prompt edit, state the need first, make the smallest possible change, show the exact diff, then update the baseline deliberately.
-2. **Single file, no build pipeline.** The application remains one `.html`, loaded from fixed CDNs and compiled by in-browser Babel. Never introduce a bundler, npm build, TypeScript migration, module split, backend, or new application runtime dependency.
+2. **Deterministic esbuild dual output (Path 2 amendment, approved v24.0).** Source lives in modular ES/JSX files under `src/` (`src/core/`, `src/ui/`, `src/styles.css`, `src/vendor-entry.js`) and builds deterministically via `node scripts/build.mjs` (`esbuild`) into BOTH (a) the strict-CSP minified Cloudflare Workers PWA (`cloudflare-app/public/`) and (b) the self-contained standalone offline HTML backup (`Nursing-Study-Suite v24.0.html`). Runtime `@babel/standalone` and external CDN `<script>` tags are prohibited; runtime dependencies (`react`, `react-dom`, `marked`, `dompurify`, `pdfjs-dist >= 4.2.67`) are self-hosted via `esbuild`. Never introduce a TypeScript migration, heavy framework rewrite, or unverified runtime CDN dependency.
 3. **The unified verifier must pass before any commit.** Do not weaken, skip, or replace a gate to obtain green output.
-4. **New behavior gets a regression assertion.** The harness extracts live functions from the shipped HTML. If an extraction anchor moves, fix the anchor and preserve a non-vacuous tail assertion.
+4. **New behavior gets a regression assertion.** The harness extracts live functions from the shipped HTML (and verifies `src/` build parity). If an extraction anchor moves, fix the anchor and preserve a non-vacuous tail assertion.
 
 ## Required verification
 

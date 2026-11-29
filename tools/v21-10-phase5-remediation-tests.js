@@ -18,11 +18,11 @@ module.exports = async function runPhase5RemediationTests(S, t) {
     return S.slice(x, y);
   };
 
-  // 1. Live extraction & M1 Babel budget ceiling (< 390 KB)
-  const babelOpen = '<script type="text/babel" data-presets="react">';
+  // 1. Live extraction & Path 2 pre-compiled #suite-app (zero runtime Babel)
+  const babelOpen = '<script id="suite-app">';
   const babelIdx = S.indexOf(babelOpen);
   const babelEnd = babelIdx >= 0 ? S.indexOf('</script>', babelIdx + babelOpen.length) : -1;
-  if (babelIdx < 0 || babelEnd < 0) throw new Error('Phase 5: missing Babel script block');
+  if (babelIdx < 0 || babelEnd < 0) throw new Error('Phase 5: missing #suite-app script block');
   const babelBytes = Buffer.byteLength(S.slice(babelIdx + babelOpen.length, babelEnd), 'utf8');
 
   const geminiCode =
@@ -68,8 +68,9 @@ module.exports = async function runPhase5RemediationTests(S, t) {
     return pos > 0 && pos < babelIdx;
   });
 
-  t('v21.10 Phase 5 (Extraction tail & M1 Babel budget): <script type="text/babel"> stays <390 KB, hoisted runners precede Babel, and live engines compile cleanly',
-    babelBytes < 390000 &&
+  t('v21.10 Phase 5 (Extraction tail & Path 2 precompiled UI): zero runtime Babel, hoisted runners precede #suite-app, and live engines compile cleanly',
+    !S.includes('type="text/babel"') &&
+    babelBytes > 50000 &&
     hoistedBeforeBabel &&
     typeof PA.paSplitPrompt === 'function' &&
     typeof CE.caseSplitSystemPrompt === 'function' &&
@@ -79,7 +80,7 @@ module.exports = async function runPhase5RemediationTests(S, t) {
     ankiRunnerCode.includes('async function ankiRunWithEnv(') &&
     nclexRunnerCode.includes('async function nclexCallGeminiWithEnv('));
 
-  // 2. M1 & M18 — Browser fixtures inject pure-JS shims before Babel and expose v21.10 parity
+  // 2. M1 & M18 — Browser fixtures inject pure-JS shims before #suite-app and expose v21.10 parity
   {
     const ankiFixture = require('./anki-browser-fixture');
     const remFixture = require('./remediation-browser-fixture');
@@ -94,11 +95,11 @@ module.exports = async function runPhase5RemediationTests(S, t) {
     const ankiFixtureSrc = fs.readFileSync(path.join(__dirname, 'anki-browser-fixture.js'), 'utf8');
     const remFixtureSrc = fs.readFileSync(path.join(__dirname, 'remediation-browser-fixture.js'), 'utf8');
 
-    t('v21.10 Phase 5 (M1 & M18 — Browser fixture Babel split & v21.10 parity): pure-JS shims precede Babel (<395 KB), Anki fixture exposes v21.10 cfg/K fields & hardened HTTP guards, and Remediation fixture wraps geminiRequest',
+    t('v21.10 Phase 5 (M1 & M18 — Browser fixture split & v21.10 parity): pure-JS shims precede #suite-app, Anki fixture exposes v21.10 cfg/K fields & hardened HTTP guards, and Remediation fixture wraps geminiRequest',
       ankiHtml.indexOf('function ankiSyntheticFixture()') < ankiBabelStart &&
       remHtml.indexOf('remediationMockGemini') < remBabelStart &&
-      ankiBabelBytes < 395000 &&
-      remBabelBytes < 395000 &&
+      ankiBabelBytes > 50000 &&
+      remBabelBytes > 50000 &&
       ankiFixtureSrc.includes("hydrogenModel:'synthetic-hydrogen'") &&
       ankiFixtureSrc.includes("neonModel:'synthetic-neon'") &&
       ankiFixtureSrc.includes('isCurrentSource:s=>s===kb') &&

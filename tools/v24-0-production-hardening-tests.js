@@ -26,7 +26,7 @@ module.exports = async function runV240ProductionHardeningTests(S, t) {
     span('function genLedgerKbKey(', 'function GenLedgerControl(') + '\n' +
     span('function ngSplitNumbered(', '// v15.17: immutable arrays retain') + '\n' +
     span('function ngAnswerLabels(', '\nfunction ngWorksheetQuestionIssues(') + '\n' +
-    span('const NCLEX_PRO_DEFAULT_URL=', '</script>\n<script type="text/babel"');
+    span('const NCLEX_PRO_DEFAULT_URL=', '</script>\n<script id="suite-app">');
 
   const buildTransport = (fetchFn, sessionStore = null) => new Function(
     'fetch', 'sessionStorage', 'AbortController', 'DOMException', 'TextDecoder', 'setTimeout', 'clearTimeout',

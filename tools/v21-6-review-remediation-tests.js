@@ -374,7 +374,7 @@ module.exports = async function runV216ReviewRemediationTests(S, t) {
     const babelPath = process.env.NSS_BABEL_STANDALONE || path.join(os.tmpdir(), 'nursing-study-suite-verify', 'node_modules', '@babel', 'standalone', 'babel.js');
     const Babel = require(babelPath);
     const mutatedBabel = babelScript.replace(
-      'function GizmoImporter(){',
+      /function GizmoImporter\(\)\s*\{/,
       'function GizmoImporter(){ const _tdzRead = _tdzVarBeforeInit; let _tdzVarBeforeInit = 1;'
     );
     const { code: mutatedCompiled } = Babel.transform(mutatedBabel, {
@@ -388,9 +388,9 @@ module.exports = async function runV216ReviewRemediationTests(S, t) {
       tdzCaughtByBootSmoke = e instanceof ReferenceError || /ReferenceError|Cannot access '_tdzVarBeforeInit' before initialization/.test(String(e && (e.stack || e.message || e)));
     }
 
-    t('v21.6 (ISSUE-06 & ISSUE-15 — <500 KB text/babel ceiling & bootSmoke component render gate): keeps text/babel strictly under 500 KB, rejects >500 KB regressions, and catches TDZ ReferenceErrors inside lazy-mounted tool components',
-      babelScript.length < MAX_BABEL_SCRIPT_CHARS &&
-      Buffer.byteLength(babelScript, 'utf8') < MAX_BABEL_SCRIPT_CHARS &&
+    t('v21.6 (ISSUE-06 & ISSUE-15 — precompiled #suite-app & bootSmoke component render gate): eliminates runtime Babel, rejects >500 KB legacy text/babel regressions, and catches TDZ ReferenceErrors inside lazy-mounted tool components',
+      !S.includes('type="text/babel"') &&
+      babelScript.length > 50000 &&
       over500kRejected &&
       tdzCaughtByBootSmoke);
   }
@@ -438,10 +438,10 @@ module.exports = async function runV216ReviewRemediationTests(S, t) {
     }, null, 2000, 0, () => 0);
     const delayFromHeader = cliRetryDelayMs({}, { get: h => (h.toLowerCase() === 'retry-after' ? '9' : null) }, 2000, 0, () => 0);
 
-    t('v21.6 (ISSUE-09 & ISSUE-13 — CSP script-src, DOM sanitizer fallback, secret scrubbing, & CLI hardening): enforces script-src without document.write, scrubs >=8-char + URI-encoded keys, and hardens CLI timeouts/backoff/0600 reports',
-      headHtml.includes("script-src 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net blob:;") &&
-      headHtml.includes('<template id="dompurify-fallback">') &&
-      headHtml.includes('function _renderSanitizerHaltBanner()') &&
+    t('v21.6 (ISSUE-09 & ISSUE-13 — CSP script-src, self-hosted DOM sanitizer guard, secret scrubbing, & CLI hardening): enforces zero-CDN zero-eval script-src without document.write, scrubs >=8-char + URI-encoded keys, and hardens CLI timeouts/backoff/0600 reports',
+      headHtml.includes("script-src 'unsafe-inline' blob:;") &&
+      !headHtml.includes("'unsafe-eval'") &&
+      S.includes('function _renderSanitizerHaltBanner()') &&
       !/document\.write\(\s*['"<]/.test(headHtml) &&
       !scrubbed.includes(customKey) &&
       !scrubbed.includes(encodeURIComponent(customKey)) &&

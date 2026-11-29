@@ -286,20 +286,21 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
 
   // 6. C5 — Boot / DOMPurify fail-closed behavioral execution
   {
-    const babelStart = S.indexOf('<script type="text/babel"');
-    const headScripts = [...S.slice(0, babelStart).matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-    const mountLine = S.slice(S.lastIndexOf('try{if(!window.React)'), S.lastIndexOf('</script>')).trim();
+    const bootMatch = S.match(/<script id="suite-boot">([\s\S]*?)<\/script>/);
+    const bootScript = bootMatch ? bootMatch[1] : '';
+    const appStart = S.indexOf('<script id="suite-app">');
+    const appEnd = S.indexOf('</script>', appStart);
+    const appScript = S.slice(appStart + '<script id="suite-app">'.length, appEnd);
+    const mountLine = appScript.slice(Math.max(appScript.lastIndexOf('try{if(!window.React)'), appScript.lastIndexOf('try {'))).trim();
     const mountJs = Babel.transform(mountLine, BROWSER_BABEL_OPTIONS).code;
 
-    function runBootScenario({ initialPurify, fallbackOutcome, mountThrows = false }) {
-      const appendedHead = [];
+    function runBootScenario({ initialPurify, mountThrows = false }) {
       const appendedBody = [];
       const timeouts = [];
       const rootNode = { innerHTML: 'loading' };
       let bootFailCount = 0;
       let mountedRenders = 0;
       const g = {
-        Babel: {},
         React: { createElement: () => ({}) },
         ReactDOM: {
           createRoot: () => ({
@@ -319,14 +320,10 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
         clearTimeout() {},
         addEventListener() {},
         document: {
-          head: { appendChild: s => appendedHead.push(s) },
           body: { appendChild: n => appendedBody.push(n) },
           getElementById: id => {
             if (id === 'root') return rootNode;
             if (id === 'latte-sanitizer-halt') return appendedBody.find(n => n.id === id) || null;
-            if (id === 'dompurify-fallback') {
-              return { content: { querySelector: () => ({ getAttribute: k => (k === 'src' ? 'https://cdn.jsdelivr.net/npm/dompurify' : 'sha384-test') }) } };
-            }
             return null;
           },
           createElement: tag => ({ tag, id: '', style: {}, setAttribute() {}, appendChild() {}, textContent: '' }),
@@ -335,41 +332,28 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
       };
       g.window = g;
       const ctx = vm.createContext(g);
-      vm.runInContext(headScripts[0], ctx);
-      vm.runInContext(headScripts[1], ctx);
+      vm.runInContext(bootScript, ctx);
       const origBootFail = g.__latteBootFail;
       g.__latteBootFail = msg => { bootFailCount++; return origBootFail(msg); };
       vm.runInContext(mountJs, ctx);
       return {
-        g, rootNode, appendedHead, appendedBody, timeouts,
+        g, rootNode, appendedBody, timeouts,
         get bootFailCount() { return bootFailCount; },
         get mountedRenders() { return mountedRenders; },
-        async settleFallback() {
-          const s = appendedHead[0];
-          if (fallbackOutcome === 'ok') { g.DOMPurify = { sanitize: x => x, isSupported: true }; s.onload(); }
-          else if (fallbackOutcome === 'malformed') { g.DOMPurify = { sanitize: 'not-a-fn' }; s.onload(); }
-          else if (fallbackOutcome === 'error') { s.onerror(); }
-          await g.__domPurifyReady;
-          await new Promise(r => setTimeout(r, 0));
-        }
       };
     }
 
     // (a) Malformed non-callable DOMPurify refuses mount and halts
-    const badObj = runBootScenario({ initialPurify: { isSupported: false }, fallbackOutcome: 'malformed' });
-    await badObj.settleFallback();
-    // (b) Fallback CDN succeeds -> mounts App
-    const okFb = runBootScenario({ initialPurify: undefined, fallbackOutcome: 'ok' });
-    await okFb.settleFallback();
-    // (c) Fallback CDN fails -> single halt banner; firing 12s timeout does NOT overwrite root
-    const failFb = runBootScenario({ initialPurify: undefined, fallbackOutcome: 'error' });
-    await failFb.settleFallback();
+    const badObj = runBootScenario({ initialPurify: { isSupported: false } });
+    // (b) Valid self-hosted DOMPurify mounts App cleanly
+    const okFb = runBootScenario({ initialPurify: { sanitize: x => x, isSupported: true } });
+    // (c) Missing DOMPurify halts cleanly with single banner; 12s timeout does NOT overwrite root
+    const failFb = runBootScenario({ initialPurify: undefined });
     failFb.timeouts.forEach(fn => fn());
-    // (d) Async mount throw inside __domPurifyReady.then(_mountApp) is caught and routed to __latteBootFail
-    const asyncThrow = runBootScenario({ initialPurify: undefined, fallbackOutcome: 'ok', mountThrows: true });
-    await asyncThrow.settleFallback();
+    // (d) Mount throw inside _mountApp is caught and routed to __latteBootFail
+    const asyncThrow = runBootScenario({ initialPurify: { sanitize: x => x, isSupported: true }, mountThrows: true });
 
-    t('v21.10 Phase 1 (C5 — DOMPurify boot & async mount gate): rejects non-callable DOMPurify, mounts cleanly on fallback success, latches single halt banner against 12s timeout overwrite, and catches async mount throws',
+    t('v21.10 Phase 1 (C5 — DOMPurify boot & mount gate): rejects non-callable DOMPurify, mounts cleanly with valid self-hosted DOMPurify, latches single halt banner against 12s timeout overwrite, and catches mount throws',
       badObj.mountedRenders === 0 && badObj.g.__latteBootFailed === true && badObj.appendedBody.length === 1 &&
       okFb.mountedRenders === 1 && okFb.g.__latteMounted === true &&
       failFb.mountedRenders === 0 && failFb.appendedBody.length === 1 && failFb.rootNode.innerHTML === 'loading' &&
@@ -469,11 +453,8 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
     const astPass = astFreeVarCheck(S, Babel);
     let injectedCaught = false;
     const mutated = S.replace(
-      'const convertText=()=>n2aConvertTextWithEnv(',
-      'const convertText=()=>{totallyMissingHandlerVar();return n2aConvertTextWithEnv('
-    ).replace(
-      'extraTags,mode,base});',
-      'extraTags,mode,base});};'
+      /function FactInspectorDrawer\(\)\s*\{/,
+      'function FactInspectorDrawer() { const _badProbe = () => totallyMissingHandlerVar;'
     );
     try { astFreeVarCheck(mutated, Babel); }
     catch (e) { injectedCaught = /totallyMissingHandlerVar/.test(e.message); }
@@ -487,7 +468,7 @@ module.exports = async function runV2110Phase1RemediationTests(S, t) {
 
     const expectedVer = (S.match(/<!-- v(\d+\.\d+) \(/) || [])[1] || '';
     t('v21.10 Phase 1 (M1, M2, H23 — Verifier guardrails): astFreeVarCheck passes live suite and catches undeclared event-handler refs, extractBabelScript enforces UTF-8 500 KB ceiling, and suiteVersion() matches release header',
-      astPass.blocksChecked >= 4 &&
+      astPass.blocksChecked >= 3 &&
       injectedCaught === true &&
       multiByteBody.length <= MAX_BABEL_SCRIPT_CHARS &&
       Buffer.byteLength(multiByteBody, 'utf8') > MAX_BABEL_SCRIPT_CHARS &&

@@ -78,7 +78,8 @@ async function run(S,t){
   t('both unit vocabularies share the same denominator grammar',count(S,'const ANKI_SUPPORTED_UNIT=/^(?:')===1&&count(S,'const CASE_SUPPORTED_UNIT=/^(?:')===1&&count(S,'(?:\\/(?:kg|ml|l|dl|hr|min|sec|day|dose|m2))*$/;')===2);
   const css=S.slice(S.indexOf('<style>'),S.indexOf('</style>'));
   t('the unused stylesheet rules are gone and the shared selectors survive',['setup-stack','badge-req','action-row','retry-banner','ext-toggle','ext-viewer','format-opt','fo-head','fo-desc','output-toolbar-actions','priority-layout'].every(c=>!new RegExp('\\.'+c+'(?![\\w-])').test(css))&&css.includes('.badge-opt{')&&css.includes('.error-banner,.tip-banner{'));
-  t('React and ReactDOM are pinned to 18.3.1 with fresh SRI',S.includes('react/18.3.1/umd/react.production.min.js" integrity="sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z"')&&S.includes('react-dom/18.3.1/umd/react-dom.production.min.js" integrity="sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1"')&&!S.includes('/18.2.0/'));
+  const pkgJson=JSON.parse(require('fs').readFileSync(require('path').join(__dirname,'..','package.json'),'utf8'));
+  t('React and ReactDOM are pinned to 18.3.1 self-hosted with zero external React CDNs',pkgJson.devDependencies.react==='18.3.1'&&pkgJson.devDependencies['react-dom']==='18.3.1'&&S.includes('<script id="suite-vendor">')&&!S.includes('cdnjs.cloudflare.com')&&!S.includes('/18.2.0/'));
   const generator=span(S,'function AnkiGenerator(){','\n// ──── TOOL: NCLEX Extractor ────');
   t('batch diagnostics JSON is built only while its details element is open',generator.includes("{diagnosticsOpen&&<pre style={{fontSize:12,whiteSpace:'pre-wrap'}}>{JSON.stringify(diagnostics,null,2)}</pre>}")&&generator.includes('onToggle={e=>setDiagnosticsOpen(e.currentTarget.open)}'));
   const preJsx=generator.slice(0,generator.indexOf('  return <Workbench'));

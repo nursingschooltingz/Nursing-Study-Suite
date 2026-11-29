@@ -4,11 +4,11 @@ const vm = require('vm');
 const { webcrypto } = require('crypto');
 
 module.exports = async function runV225SuiteAndSyncTests(S, t) {
-  const babelStart = S.indexOf('<script type="text/babel"');
-  if (babelStart < 0) throw new Error('v22.5 tests: missing text/babel block');
+  const babelStart = S.indexOf('<script id="suite-app">');
+  if (babelStart < 0) throw new Error('v22.5 tests: missing #suite-app block');
   const headSource = S.slice(0, babelStart);
-  const inlineBlocks = [...headSource.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-  if (inlineBlocks.length < 3) throw new Error('v22.5 tests: expected >= 3 plain script blocks');
+  const inlineBlocks = [...headSource.matchAll(/^<script(?:\s+id="suite-(?:boot|core)")?>([\s\S]*?)^<\/script>/gm)].map(m => m[1]);
+  if (inlineBlocks.length < 2) throw new Error('v22.5 tests: expected >= 2 plain script blocks');
 
   const noop = () => {};
   const makeMockStorage = () => {

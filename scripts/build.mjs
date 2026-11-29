@@ -1,0 +1,369 @@
+#!/usr/bin/env node
+// Deterministic esbuild dual-output builder for P-LATE Nursing Study Suite (Path 2 + Option C):
+//   Output A: Nursing-Study-Suite v24.0.html — self-contained offline HTML (zero @babel/standalone, zero external CDNs)
+//   Output B: cloudflare-app/public/         — strict-CSP minified PWA with content-hashed /assets/* & encrypted Vault sync
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import * as esbuild from 'esbuild';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = path.resolve(__dirname, '..');
+const SRC_DIR = path.join(REPO_ROOT, 'src');
+const PWA_PUBLIC = path.join(REPO_ROOT, 'cloudflare-app', 'public');
+const PWA_ASSETS = path.join(PWA_PUBLIC, 'assets');
+const PWA_ICONS = path.join(PWA_PUBLIC, 'icons');
+
+export const SUITE_VERSION = '24.0';
+export const STANDALONE_HTML_NAME = `Nursing-Study-Suite v${SUITE_VERSION}.html`;
+
+export const CORE_MODULES = [
+  '01-config-gemini.js',
+  '02-pdf-pptx-intake.js',
+  '03-kb-engine.js',
+  '04-anki-engine.js',
+  '05-nclex-engine.js',
+  '06-case-engine.js',
+  '07-gizmo-print-course.js',
+  '08-hoisted-runners.js',
+  '09-nclex-pro-sync.js',
+  '10-suite-vault.js',
+];
+
+export const UI_MODULES = [
+  '01-shared-components.jsx',
+  '02-course-and-kb-tools.jsx',
+  '03-priority-and-anki-tools.jsx',
+  '04-nclex-and-case-tools.jsx',
+  '05-app-shell.jsx',
+];
+
+function shortHash(bufOrStr) {
+  return crypto.createHash('sha256').update(bufOrStr).digest('hex').slice(0, 8);
+}
+
+function readLf(p) {
+  const s = fs.readFileSync(p, 'utf8');
+  if (s.includes('\r')) throw new Error(`CR byte found in LF-only source file: ${p}`);
+  return s;
+}
+
+const SUITE_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+  <rect width="192" height="192" rx="38" fill="#17384d"/>
+  <rect x="16" y="16" width="160" height="160" rx="28" fill="none" stroke="#5cc8b4" stroke-opacity="0.35" stroke-width="4"/>
+  <text x="96" y="122" text-anchor="middle" font-family="system-ui,-apple-system,sans-serif" font-size="96" font-weight="800" fill="#f7f4ec">P</text>
+  <circle cx="144" cy="48" r="14" fill="#5cc8b4"/>
+</svg>\n`;
+
+const MANIFEST_JSON = JSON.stringify({
+  name: 'P-LATE Nursing Study Suite',
+  short_name: 'P-LATE Suite',
+  description: 'Encrypted source-cited nursing study suite (LATTE KB, Anki, NCLEX, Case Studies)',
+  start_url: '/',
+  scope: '/',
+  display: 'standalone',
+  background_color: '#f5f2eb',
+  theme_color: '#17384d',
+  icons: [
+    { src: '/icons/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' },
+  ],
+}, null, 2) + '\n';
+
+function buildPwaSw(buildHash, { stylesRel, vendorRel, appRel, workerRel }) {
+  return `const CACHE = 'suite-pwa-${buildHash}';
+const SHELL_ASSETS = [
+  '/index.html',
+  '/${stylesRel}',
+  '/${vendorRel}',
+  '/${appRel}',
+  '/${workerRel}',
+  '/manifest.webmanifest',
+  '/icons/icon.svg',
+];
+const SHELL_ASSET_SET = new Set(SHELL_ASSETS);
+const NETWORK_FIRST_SET = new Set(['/index.html', '/manifest.webmanifest']);
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
+
+function offlineFallbackResponse() {
+  return new Response('Offline — cached shell unavailable', {
+    status: 503,
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  });
+}
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+  const cachePath = (req.mode === 'navigate' || url.pathname === '/') ? '/index.html' : url.pathname;
+  if (!SHELL_ASSET_SET.has(cachePath)) return;
+  const cacheKey = new Request(url.origin + cachePath, { method: 'GET' });
+  event.respondWith(
+    caches.open(CACHE).then(async (cache) => {
+      if (NETWORK_FIRST_SET.has(cachePath)) {
+        try {
+          const res = await fetch(req);
+          if (res && res.ok && res.type === 'basic') await cache.put(cacheKey, res.clone());
+          return res;
+        } catch {
+          return (await cache.match(cacheKey)) || offlineFallbackResponse();
+        }
+      }
+      const cached = await cache.match(cacheKey);
+      if (cached) return cached;
+      try {
+        const res = await fetch(req);
+        if (res && res.ok && res.type === 'basic') await cache.put(cacheKey, res.clone());
+        return res;
+      } catch {
+        return offlineFallbackResponse();
+      }
+    })
+  );
+});
+`;
+}
+
+export async function buildSuite({ checkOnly = false } = {}) {
+  // 1. Bundle self-hosted vendor libraries (React 18.3.1, ReactDOM 18.3.1, marked 15, DOMPurify 3.5, pdfjs-dist 4.10.38)
+  const vendorRes = await esbuild.build({
+    entryPoints: [path.join(SRC_DIR, 'vendor-entry.js')],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: true,
+    target: ['chrome110', 'safari16', 'firefox110'],
+    define: { 'process.env.NODE_ENV': '"production"' },
+    legalComments: 'none',
+  });
+  const vendorCode = vendorRes.outputFiles[0].text.replace(/\r\n/g, '\n');
+  if (/<\/script/i.test(vendorCode)) throw new Error('Vendor bundle contains </script sequence');
+  const vendorHash = shortHash(vendorCode);
+  const vendorRel = `assets/vendor.${vendorHash}.js`;
+
+  // 2. Self-hosted pdfjs-dist 4.10.38 legacy ESM worker
+  const pdfWorkerPath = path.join(REPO_ROOT, 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.worker.min.mjs');
+  if (!fs.existsSync(pdfWorkerPath)) throw new Error(`Missing pdf.worker.min.mjs at ${pdfWorkerPath}`);
+  const pdfWorkerBytes = fs.readFileSync(pdfWorkerPath);
+  const pdfWorkerHash = shortHash(pdfWorkerBytes);
+  const workerRel = `assets/pdf.worker.${pdfWorkerHash}.mjs`;
+  // Deterministic gzip (mtime=0 via Node zlib) for standalone offline HTML embedding
+  const pdfWorkerGzB64 = zlib.gzipSync(pdfWorkerBytes, { level: 9 }).toString('base64');
+
+  // 3. Read authored sources (LF-only)
+  const releaseHistory = readLf(path.join(SRC_DIR, 'release-history.html')).trimEnd();
+  const stylesRaw = readLf(path.join(SRC_DIR, 'styles.css')).trimEnd();
+  const bootGuard = readLf(path.join(SRC_DIR, '00-boot-guard.js')).trimEnd();
+  const coreCode = CORE_MODULES.map(f => readLf(path.join(SRC_DIR, 'core', f)).trimEnd()).join('\n');
+  const uiJsx = UI_MODULES.map(f => readLf(path.join(SRC_DIR, 'ui', f)).trimEnd()).join('\n');
+
+  // 4. Pre-compile JSX via esbuild (ZERO @babel/standalone at runtime!)
+  const uiCompiledReadable = (await esbuild.transform(uiJsx, {
+    loader: 'jsx',
+    jsx: 'transform',
+    jsxFactory: 'React.createElement',
+    jsxFragment: 'React.Fragment',
+    target: 'es2022',
+    minify: false,
+  })).code.replace(/\r\n/g, '\n').trimEnd();
+  if (/<\/script/i.test(uiCompiledReadable)) throw new Error('Compiled UI script contains </script sequence');
+
+  // 5. Output A: Standalone Offline HTML (Nursing-Study-Suite v24.0.html)
+  const offlineCsp = [
+    "default-src 'none'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "script-src 'unsafe-inline' blob:",
+    "img-src 'none'",
+    "media-src 'none'",
+    "worker-src blob:",
+    "frame-src 'self' blob:",
+    "connect-src 'self' blob: data: https://generativelanguage.googleapis.com https://*.workers.dev http://localhost:* http://127.0.0.1:* http://[::1]:*",
+    "style-src 'unsafe-inline'",
+    "font-src 'none'",
+  ].join('; ');
+
+  const standaloneHtml = [
+    '<!DOCTYPE html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="UTF-8" />',
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+    '<!-- Referrer & CSP hardening (v24.0 Path 2): zero external script CDNs, zero unsafe-eval, zero @babel/standalone. -->',
+    '<meta name="referrer" content="no-referrer" />',
+    `<meta http-equiv="Content-Security-Policy" content="${offlineCsp}">`,
+    '<title>P-LATE Study Suite</title>',
+    releaseHistory,
+    '<!-- v24.0 (Path 2): Self-hosted bundled React 18.3.1, ReactDOM 18.3.1, marked 15, DOMPurify 3.5, and pdfjs-dist 4.10.38 (>= 4.2.67). Zero external CDNs; zero @babel/standalone. -->',
+    '<style>',
+    stylesRaw,
+    '</style>',
+    '</head>',
+    '<body>',
+    '<div id="root"><div id="boot-status" role="status" style="max-width:720px;margin:60px auto;padding:24px;color:var(--text-dim);font-family:var(--font-ui);font-size:13px">Loading P-LATE Study Suite…</div></div>',
+    '<script id="suite-vendor">',
+    vendorCode.trimEnd(),
+    '</script>',
+    '<script id="suite-pdf-worker">',
+    `window.__SUITE_PDF_WORKER_GZ_B64__=${JSON.stringify(pdfWorkerGzB64)};`,
+    '</script>',
+    '<script id="suite-boot">',
+    bootGuard,
+    '</script>',
+    '<script id="suite-core">',
+    coreCode,
+    '</script>',
+    '<script id="suite-app">',
+    uiCompiledReadable,
+    '</script>',
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n');
+
+  // 6. Output B: Hosted Option C Strict-CSP PWA (cloudflare-app/public/)
+  const cssMin = (await esbuild.transform(stylesRaw, {
+    loader: 'css',
+    minify: true,
+    target: ['chrome110', 'safari16', 'firefox110'],
+  })).code.replace(/\r\n/g, '\n');
+  const cssHash = shortHash(cssMin);
+  const stylesRel = `assets/styles.${cssHash}.css`;
+
+  const pwaBootPrelude = [
+    'window.__SUITE_HOSTED_PWA__=true;',
+    `window.__SUITE_PDF_WORKER_URL__=${JSON.stringify(workerRel)};`,
+    `if(typeof navigator!=='undefined'&&'serviceWorker'in navigator&&typeof location!=='undefined'&&location.protocol==='https:'){window.addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{});},{once:true});}`,
+  ].join('\n');
+
+  const pwaAppCombined = [pwaBootPrelude, bootGuard, coreCode, uiCompiledReadable].join('\n');
+  const pwaAppMin = (await esbuild.transform(pwaAppCombined, {
+    loader: 'js',
+    minify: true,
+    target: 'es2022',
+    legalComments: 'none',
+  })).code.replace(/\r\n/g, '\n');
+  const appHash = shortHash(pwaAppMin);
+  const appRel = `assets/app.${appHash}.js`;
+
+  const pwaIndexHtml = [
+    '<!DOCTYPE html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="UTF-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">',
+    '<meta name="referrer" content="no-referrer">',
+    '<meta name="theme-color" content="#17384d">',
+    '<meta name="robots" content="noindex, nofollow, noarchive">',
+    '<meta name="apple-mobile-web-app-capable" content="yes">',
+    '<meta name="apple-mobile-web-app-title" content="P-LATE Suite">',
+    '<link rel="manifest" href="/manifest.webmanifest">',
+    '<link rel="icon" type="image/svg+xml" href="/icons/icon.svg">',
+    `<link rel="stylesheet" href="${stylesRel}">`,
+    '<title>P-LATE Study Suite — Encrypted Cloud PWA</title>',
+    '</head>',
+    '<body>',
+    '<div id="root"><div id="boot-status" role="status" class="suite-boot-status">Loading P-LATE Study Suite…</div></div>',
+    `<script defer src="${vendorRel}"></script>`,
+    `<script defer src="${appRel}"></script>`,
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n');
+
+  const pwaBuildHash = shortHash(`${vendorHash}:${pdfWorkerHash}:${cssHash}:${appHash}:${shortHash(pwaIndexHtml)}`);
+  const pwaSwJs = buildPwaSw(pwaBuildHash, { stylesRel, vendorRel, appRel, workerRel });
+
+  const outputs = {
+    standalonePath: path.join(REPO_ROOT, STANDALONE_HTML_NAME),
+    standaloneHtml,
+    pwaBuildHash,
+    stylesRel,
+    vendorRel,
+    appRel,
+    workerRel,
+    pwaFiles: new Map([
+      [stylesRel, cssMin],
+      [vendorRel, vendorCode],
+      [appRel, pwaAppMin],
+      [workerRel, pdfWorkerBytes],
+      ['index.html', pwaIndexHtml],
+      ['sw.js', pwaSwJs],
+      ['manifest.webmanifest', MANIFEST_JSON],
+      ['icons/icon.svg', SUITE_ICON_SVG],
+    ]),
+  };
+
+  if (checkOnly) {
+    if (!fs.existsSync(outputs.standalonePath)) {
+      throw new Error(`Missing built standalone HTML: ${STANDALONE_HTML_NAME}. Run \`node scripts/build.mjs\`.`);
+    }
+    const diskHtml = fs.readFileSync(outputs.standalonePath, 'utf8');
+    if (diskHtml !== standaloneHtml) {
+      throw new Error(`${STANDALONE_HTML_NAME} is out of date with src/. Run \`node scripts/build.mjs\`.`);
+    }
+    for (const [rel, expected] of outputs.pwaFiles) {
+      const full = path.join(PWA_PUBLIC, rel);
+      if (!fs.existsSync(full)) {
+        throw new Error(`Missing built PWA file cloudflare-app/public/${rel}. Run \`node scripts/build.mjs\`.`);
+      }
+      const actual = Buffer.isBuffer(expected) ? fs.readFileSync(full) : fs.readFileSync(full, 'utf8');
+      const ok = Buffer.isBuffer(expected) ? expected.equals(actual) : actual === expected;
+      if (!ok) {
+        throw new Error(`Built PWA file cloudflare-app/public/${rel} is out of date with src/. Run \`node scripts/build.mjs\`.`);
+      }
+    }
+    return outputs;
+  }
+
+  // Write Output A (standalone offline HTML)
+  fs.writeFileSync(outputs.standalonePath, standaloneHtml, 'utf8');
+
+  // Write Output B (hosted PWA with clean assets dir)
+  fs.mkdirSync(PWA_ASSETS, { recursive: true });
+  fs.mkdirSync(PWA_ICONS, { recursive: true });
+  for (const old of fs.readdirSync(PWA_ASSETS)) {
+    fs.unlinkSync(path.join(PWA_ASSETS, old));
+  }
+  for (const [rel, content] of outputs.pwaFiles) {
+    const full = path.join(PWA_PUBLIC, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    if (Buffer.isBuffer(content)) fs.writeFileSync(full, content);
+    else fs.writeFileSync(full, content, 'utf8');
+  }
+
+  return outputs;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  const checkOnly = process.argv.includes('--check');
+  const out = await buildSuite({ checkOnly });
+  if (checkOnly) {
+    console.log(`PASS  Deterministic build check (${STANDALONE_HTML_NAME} + cloudflare-app/public hash ${out.pwaBuildHash})`);
+  } else {
+    console.log(`Built ${STANDALONE_HTML_NAME} (${(Buffer.byteLength(out.standaloneHtml, 'utf8') / 1024).toFixed(1)} KB)`);
+    console.log(`Built cloudflare-app/public/ (PWA hash ${out.pwaBuildHash}):`);
+    console.log(`  vendor: ${out.vendorRel}`);
+    console.log(`  app:    ${out.appRel}`);
+    console.log(`  styles: ${out.stylesRel}`);
+    console.log(`  worker: ${out.workerRel}`);
+  }
+}

@@ -2,17 +2,16 @@
 'use strict';
 const assert=require('assert');
 const fs=require('fs');
+const zlib=require('zlib');
 const {resolveSuiteFile}=require('./repo-checks');
-const EXPECTED_PURIFY_HASH='sha384-a7SzOxErzJ3ZpQz0zJ32d67dSitNzPcbfybc/ykU9KJhMgZkwqfSxlhhdJRS+XGL'; // v17.4: DOMPurify 3.4.16, identical bytes on both CDNs
-const EXPECTED_WORKER_HASH='sha384-SnzOobpRMLXZ52iJvZm/C0fYw0OQemTXzTjIsdsfMcrCtCEe9qgzxTd3RSklO5x2';
 function extract(source,start,end){const a=source.indexOf(start),b=source.indexOf(end,a+start.length);if(a<0||b<a)throw Error('Resource regression anchor missing: '+start);return source.slice(a,b);}
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{promise,resolve,reject};};
 async function runTests(source,test=(name,ok)=>assert.ok(ok,name)){
   let count=0;const t=(name,ok)=>{count++;test('resources: '+name,!!ok);};
   const rejected=async promise=>{try{await promise;return false;}catch{return true;}};
-  const pins=[...source.matchAll(/<script src="([^"]+)" integrity="([^"]+)"/g)];
-  t('seven SRI script resources remain distinct from the worker pin',pins.length===7&&pins.every(p=>p[2].startsWith('sha384-')));
-  t('both sanitizer CDNs use the verified current patch',pins.filter(p=>p[1].includes('purify')).every(p=>p[1].includes('3.4.16')&&p[2]===EXPECTED_PURIFY_HASH));
+  const externalScripts=[...source.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']https?:\/\//gi)];
+  t('zero external CDN script tags remain (self-hosted vendor bundle)',externalScripts.length===0&&source.includes('<script id="suite-vendor">'));
+  t('embedded gzipped pdfjs-dist 4.10.38 worker and self-hosted DOMPurify are bundled',source.includes('<script id="suite-pdf-worker">')&&source.includes('window.__SUITE_PDF_WORKER_GZ_B64__=')&&source.includes('pdfjs-dist 4.10.38'));
   t('main CSP locks fallback with default-src none while explicitly scoping active directives',
     source.includes("default-src 'none';")&&
     source.includes("img-src 'none'; media-src 'none'; worker-src blob:; frame-src 'self' blob:"));
@@ -58,13 +57,18 @@ async function runTests(source,test=(name,ok)=>assert.ok(ok,name)){
   afterPrint();timeout();
   t('iframe afterprint and timeout share idempotent cleanup',removed===1);
 
-  const workerSource=extract(source,'const PDF_WORKER_INTEGRITY=','// v15.4: coordinate-aware page assembly');
+  const workerSource=extract(source,'let _pdfWorkerOwner=null;','// v15.4: coordinate-aware page assembly');
+  const sampleWorkerGzB64=zlib.gzipSync(Buffer.from('/* synthetic pdf worker */','utf8')).toString('base64');
   function env(options={}){
-    const state={fetches:[],workers:[],wrappers:[],documents:[],tasks:[],urls:[],revoked:[],pagehide:null};
+    const state={workers:[],wrappers:[],documents:[],tasks:[],urls:[],revoked:[],pagehide:null};
     class NativeWorker extends EventTarget{
-      constructor(url){super();this.url=url;this.terminated=0;state.workers.push(this);
+      constructor(url,opts){super();this.url=url;this.opts=opts||{};this.terminated=0;state.workers.push(this);
         if(options.workerThrows)throw Error('synthetic CSP startup failure');
-        queueMicrotask(()=>{const event=options.workerError?new Event('error'):new MessageEvent('message',{data:{action:'ready',sourceName:'worker',targetName:'main'}});this.dispatchEvent(event);});
+        queueMicrotask(()=>{
+          if(options.holdReady)return;
+          const event=options.workerError?new Event('error'):new MessageEvent('message',{data:{action:'ready',sourceName:'worker',targetName:'main'}});
+          this.dispatchEvent(event);
+        });
       }
       terminate(){this.terminated++;}
     }
@@ -72,11 +76,14 @@ async function runTests(source,test=(name,ok)=>assert.ok(ok,name)){
       constructor({port}){assert.ok(port instanceof NativeWorker,'worker port required; fake-worker path is prohibited');this.port=port;this.promise=Promise.resolve();this.destroyed=0;state.wrappers.push(this);}
       destroy(){this.destroyed++;}
     }
-    const fetcher=async(url,config)=>{state.fetches.push({url,config});if(options.fetch)return options.fetch(url,config,state.fetches.length);
-      return{ok:true,arrayBuffer:async()=>new Uint8Array([1,2,3]).buffer};};
-    const api=new Function('fetch','Worker','pdfjsLib','URL','Blob','AbortController','window',workerSource+
-      ';return {pdfEnsureVerifiedWorker,getPdfDoc,destroyPdfDoc,pdfDisposeWorker,PDF_WORKER_URLS,PDF_WORKER_INTEGRITY};')(
-        fetcher,NativeWorker,{PDFWorker:Wrapper,getDocument:config=>{
+    const winObj={
+      __SUITE_PDF_WORKER_URL__:options.sameOriginUrl||'',
+      __SUITE_PDF_WORKER_GZ_B64__:options.noEmbedded?'':sampleWorkerGzB64,
+      addEventListener:(name,fn)=>{if(name==='pagehide')state.pagehide=fn;},
+    };
+    const api=new Function('Worker','pdfjsLib','URL','Blob','AbortController','DecompressionStream','Response','atob','Uint8Array','window',workerSource+
+      ';return {pdfEnsureVerifiedWorker,getPdfDoc,destroyPdfDoc,pdfDisposeWorker};')(
+        NativeWorker,{PDFWorker:Wrapper,getDocument:config=>{
           assert.ok(config.worker instanceof Wrapper,'document must use the explicit verified shared worker');
           const doc={config,destroyed:0,destroy(){this.destroyed++;return Promise.resolve();}};state.documents.push(doc);
           const pending=options.holdDocument?deferred():null;
@@ -84,16 +91,17 @@ async function runTests(source,test=(name,ok)=>assert.ok(ok,name)){
           state.tasks.push(task);return task;
         }},
         {createObjectURL:blob=>{const url='blob:synthetic-'+state.urls.length;state.urls.push({url,blob});return url;},
-          revokeObjectURL:url=>state.revoked.push(url)},Blob,AbortController,{addEventListener:(name,fn)=>{if(name==='pagehide')state.pagehide=fn;}});
-    return{api,state};
+          revokeObjectURL:url=>state.revoked.push(url)},Blob,AbortController,DecompressionStream,Response,
+        s=>Buffer.from(s,'base64').toString('binary'),Uint8Array,winObj);
+    return{api,state,winObj};
   }
   const file=()=>({arrayBuffer:async()=>new Uint8Array([37,80,68,70]).buffer});
   const primary=env(),first=file(),second=file();
   const p1=primary.api.getPdfDoc(first),same=primary.api.getPdfDoc(first),p2=primary.api.getPdfDoc(second);
   const docs=await Promise.all([p1,p2]);
   t('one File shares its pending document promise',same===p1);
-  t('concurrent documents share one verified worker',primary.state.fetches.length===1&&primary.state.workers.length===1&&primary.state.wrappers.length===1&&docs.length===2);
-  t('worker integrity is native and credentials are omitted',primary.state.fetches[0].config.integrity===EXPECTED_WORKER_HASH&&primary.state.fetches[0].config.credentials==='omit'&&primary.state.fetches[0].config.mode==='cors');
+  t('concurrent documents share one bundled module worker',primary.state.workers.length===1&&primary.state.wrappers.length===1&&docs.length===2);
+  t('bundled offline worker runs as an ES module Blob worker without external fetches',primary.state.workers[0].opts.type==='module'&&primary.state.urls.length===1);
   t('getDocument retains isEvalSupported false and explicit worker',docs.every(doc=>doc.config.isEvalSupported===false&&doc.config.worker===primary.state.wrappers[0]));
   primary.api.destroyPdfDoc(first);await Promise.resolve();await Promise.resolve();
   t('destroying one document keeps sibling and shared worker alive',docs[0].destroyed===1&&docs[1].destroyed===0&&primary.state.workers[0].terminated===0&&primary.state.wrappers[0].destroyed===0);
@@ -106,17 +114,17 @@ async function runTests(source,test=(name,ok)=>assert.ok(ok,name)){
   await primary.api.getPdfDoc(second);
   t('opening after cleanup never returns destroyed cached document',primary.state.documents.length===3&&primary.state.workers.length===2);
   primary.api.pdfDisposeWorker();
-  const fallback=env({fetch:async(url,config,n)=>{if(n===1)throw Error('integrity mismatch');return{ok:true,arrayBuffer:async()=>new Uint8Array([4]).buffer};}});
-  await fallback.api.getPdfDoc(file());
-  t('primary verification failure uses separately pinned fallback',fallback.state.fetches.length===2&&fallback.state.fetches.every(r=>r.config.integrity===EXPECTED_WORKER_HASH)&&fallback.state.workers.length===1);
-  fallback.api.pdfDisposeWorker();
-  let blocked=true;
-  const failures=env({fetch:async()=>{if(blocked)throw Error('hash mismatch');return{ok:true,arrayBuffer:async()=>new Uint8Array([5]).buffer};}});
+  const hosted=env({sameOriginUrl:'assets/pdf.worker.deadbeef.mjs',noEmbedded:true});
+  await hosted.api.getPdfDoc(file());
+  t('hosted PWA mode spawns same-origin content-hashed module worker directly',hosted.state.workers.length===1&&hosted.state.workers[0].url==='assets/pdf.worker.deadbeef.mjs'&&hosted.state.workers[0].opts.type==='module'&&hosted.state.urls.length===0);
+  hosted.api.pdfDisposeWorker();
+  const missing=env({noEmbedded:true});
   const retryFile=file();
-  t('both integrity failures reject before any worker executes',await rejected(failures.api.getPdfDoc(retryFile))&&failures.state.workers.length===0&&failures.state.urls.length===0);
-  blocked=false;await failures.api.getPdfDoc(retryFile);
-  t('failed initialization is explicitly retryable on the next open',failures.state.workers.length===1&&failures.state.fetches.length===3);
-  failures.api.pdfDisposeWorker();
+  t('missing bundled worker rejects fail-closed before any worker executes',await rejected(missing.api.getPdfDoc(retryFile))&&missing.state.workers.length===0&&missing.state.urls.length===0);
+  missing.winObj.__SUITE_PDF_WORKER_GZ_B64__=sampleWorkerGzB64;
+  await missing.api.getPdfDoc(retryFile);
+  t('failed initialization is explicitly retryable on the next open',missing.state.workers.length===1);
+  missing.api.pdfDisposeWorker();
   for(const flag of ['workerThrows','workerError']){
     const broken=env({[flag]:true});
     t(flag+' fails closed without fake worker',await rejected(broken.api.getPdfDoc(file()))&&broken.state.wrappers.length===0&&broken.state.documents.length===0);
@@ -124,15 +132,15 @@ async function runTests(source,test=(name,ok)=>assert.ok(ok,name)){
   }
   const loading=env({holdDocument:true}),loadingFile=file(),pendingDoc=loading.api.getPdfDoc(loadingFile);
   const pendingRejected=rejected(pendingDoc);
-  for(let i=0;i<10&&!loading.state.tasks.length;i++)await Promise.resolve();
+  for(let i=0;i<50&&!loading.state.tasks.length;i++)await new Promise(r=>setTimeout(r,2));
   loading.api.destroyPdfDoc(loadingFile);
   t('removing a pending PDF destroys its loading task',await pendingRejected&&loading.state.tasks[0].destroyed===1&&loading.state.workers[0].terminated===0);
   loading.api.pdfDisposeWorker();
-  const fetchPending=deferred(),cancelled=env({fetch:()=>fetchPending.promise});
+  const cancelled=env({holdReady:true});
   const old=cancelled.api.getPdfDoc(file()),oldRejected=rejected(old);
+  for(let i=0;i<50&&!cancelled.state.workers.length;i++)await new Promise(r=>setTimeout(r,2));
   cancelled.api.pdfDisposeWorker();
-  fetchPending.resolve({ok:true,arrayBuffer:async()=>new Uint8Array([1]).buffer});
-  t('cleanup during verification prevents late worker startup',await oldRejected&&cancelled.state.workers.length===0);
+  t('cleanup during worker startup cancels cleanly and terminates worker',await oldRejected&&cancelled.state.wrappers.length===0&&cancelled.state.workers[0].terminated===1);
   return count;
 }
 module.exports={runTests};

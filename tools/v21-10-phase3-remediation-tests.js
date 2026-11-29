@@ -32,14 +32,12 @@ module.exports = async function runV2110Phase3RemediationTests(S, t) {
     return S.slice(a, b);
   }
 
-  // Extract the live plain-ES2020 pure-engine script (everything inside the main non-Babel <script>)
-  const babelTag = '<script type="text/babel" data-presets="react">';
-  const babelIdx = S.indexOf(babelTag);
-  if (babelIdx < 0) throw new Error('Missing text/babel script tag');
-  const mainClose = S.lastIndexOf('</script>', babelIdx);
-  const mainOpen = S.lastIndexOf('<script>', mainClose);
-  if (mainOpen < 0 || mainClose < 0) throw new Error('Missing main pure-engine <script> block');
-  const pureSrc = S.slice(mainOpen + '<script>'.length, mainClose);
+  // Extract the live plain-ES2020 pure-engine script (#suite-core)
+  const coreOpenTag = '<script id="suite-core">';
+  const mainOpen = S.indexOf(coreOpenTag);
+  const mainClose = mainOpen >= 0 ? S.indexOf('</script>', mainOpen + coreOpenTag.length) : -1;
+  if (mainOpen < 0 || mainClose < 0) throw new Error('Missing #suite-core pure-engine <script> block');
+  const pureSrc = S.slice(mainOpen + coreOpenTag.length, mainClose);
 
   let seq = 0;
   const mockWin = { addEventListener() {}, removeEventListener() {}, location: { protocol: 'file:' } };

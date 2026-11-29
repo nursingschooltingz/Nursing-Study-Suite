@@ -1,0 +1,333 @@
+<!-- v24.0 (2026-11-28): Path 2 Modular ESBuild Dual Output + Option C Encrypted Cloudflare PWA Sync + Production Hardening —
+     splits the monolithic HTML into modular domain/UI sources under src/ built deterministically via esbuild into BOTH
+     (a) a strict-CSP minified Cloudflare Workers PWA (cloudflare-app/) with separate Vault v2 PBKDF2-600k/AES-256-GCM
+     per-KB/ledger/settings cloud sync (Gemini API key remains sessionStorage-only) and (b) a self-contained offline HTML
+     backup (Nursing-Study-Suite v24.0.html) with zero @babel/standalone, zero external runtime CDNs, and self-hosted
+     React 18.3.1, marked 15, DOMPurify 3.5, and pdfjs-dist 4.10.38 (>= 4.2.67, closing CVE-2024-4367). Includes Carbon
+     thinkingLevel guards, O(N) SSE parsing, per-hop continuation retries, FSRS-7 dual-trace retrievability parity (<1e-9),
+     O(S) clinicalData cdDelta/cdInherit compaction, 32 MB gunzip bomb cap, PUT 401 cache eviction, and sessionStorage secret
+     redaction. All 13 frozen prompt constants in prompt-baseline.json unchanged. -->
+<!-- v23.4 (2026-11-28): NCLEX Pro Vault v2 E2E Crypto Sync Upgrade (nclexProVaultSession, nclexProSyncToCloud,
+     nclexProSyncFlashcardsToCloud, nclexProPullWeakTagPrescription) — validates /api/meta (kdfVersion=2,
+     iterations in [200000, 2000000], distinct >=16-byte salts), applies domain-separated PBKDF2-SHA256 salts
+     ('nclex-auth-v2:' / 'nclex-enc-v2:'), binds endpoint-specific AES-GCM AAD ('nclex-v2:<blobKey>') across
+     progress:v2 / ai_bank:v1 / ai_flashcards:v1, gzip-compresses uploads and decompresses 0x1f 0x8b sync blobs,
+     guards expectedRev to non-negative integers, and sends encVer: 2 on PUTs. All 13 frozen prompt constants
+     in prompt-baseline.json unchanged. -->
+<!-- v23.3 (2026-11-24): Ordering Answer Normalizer, Validator & NCLEX Pro Sync Fix (ngCanonicalOrderingAnswers,
+     ngOrderingAnswers, nclexProConvertWorksheet) — recognizes sequential 1..n ordinal-prefixed arrow sequences
+     ("1. Step A -> 2. Step B -> ...") and full-sentence trailing periods while keeping v17.15 rejection of
+     non-sequential/rank numbers. All 13 frozen prompt constants in prompt-baseline.json unchanged. -->
+<!-- v23.2 (2026-11-24): Default Parallel KB Lanes, NGN Matrix Schema & Normalizer Fix, Topic-Based Cross-Session
+     Progress Bar & Untouched-Topic Rotation (Case Studies + NCLEX Generator), End-of-Document Validation Banners, &
+     NCLEX Pro Tag Parity (laneCount=2, CASE_STUDY_JSON_SCHEMA, caseNormalizeParsedNgnFields, genLedgerTopicKey,
+     genLedgerExcludeTopicSet, genLedgerTopicScopeStats, GenLedgerControl, caseSliceBroadMixedEntries, caseBuildBatchTargets,
+     caseEstimateWavePlan, caseRunBatchWithEnv, ngBatchStart, ngAllocateBatch, ngRunGeneratorWithEnv, caseComposeSingleExportMd,
+     casePacketToMarkdown, ngBuildWorksheetMd, n2aConvertText, nclexProKbMeta, nclexProComposeTags, nclexProConvertWorksheet,
+     nclexProConvertCaseStudy, nclexProConvertAnkiDeck). All 13 frozen prompt constants in prompt-baseline.json unchanged. -->
+<!-- v23.1 (2026-11-24): RECITATION Auto-Split Fallback in Knowledge Base Builder (Pass 1 Extraction & Pass 2 Omission Audit) —
+     halves and requeues chunks stopped by Gemini FinishReason.RECITATION via kbSplitChunk (bounded at depth < 4) so surrounding
+     pages and paragraphs are recovered instead of dropping an entire multi-page chunk. All 13 frozen prompt constants in
+     prompt-baseline.json unchanged. -->
+<!-- v23.0 (2026-11-23): Production Hardening — User-Configurable NCLEX Pro Vault URL, Optimistic-Concurrency E2E Sync
+     (expectedRev + 409 Conflict retry + timestamped LWW tombstones), Foreign-KB Leech Isolation, Fail-Closed NGN Converters,
+     Case Study FSRS Focus Injection, Gemini Prefix-Cache Hoisting & Stream Keep-Alives, Zero document.write() PDF Export,
+     and Deprecated Safety Category Cleanup. All 13 frozen prompt constants in prompt-baseline.json unchanged. -->
+<!-- v22.6 (2026-11-23): Closed-Loop NCLEX Pro FSRS Weak-Tag Prescription Bridge & Leech Fact Re-Angling
+     (nclexProFsrsRetrievability, nclexProIsLeechSr, nclexProAnalyzeWeakTagPrescription,
+     nclexProPullWeakTagPrescription, nclexProApplyPrescriptionToNclex, nclexProApplyPrescriptionToCases,
+     NclexProWeakTagBridge, AnkiNoteDiagnostics, NclexProSettingsField, NCLEXGenerator, CaseStudyGenerator).
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     Adds read-only E2E-decrypted /api/progress + /api/ai-bank + /api/ai-flashcards cloud pull and offline
+     prescription/progress JSON import so NCLEX Pro's FSRS-5 forgetting curves, P-LATE × Trap weaknesses,
+     and lapsed Leech factIds auto-scope 05 · NCLEX Generator and 06 · Clinical Case Study Generator
+     (including opt-in re-unlocking of Leech facts from the used-fact exclusion ledger for fresh clinical re-angling). -->
+<!-- v22.5 (2026-11-23): Case Study MCQ/NGN Enforcement, NGN Schema Alignment, Broad-KB Topic Rotation,
+     Fact-Reuse Transparency, Answer Key Used-Fact Categories, Consolidated Diagnostics, & NCLEX Pro Anki Sync
+     (buildCaseStudyJsonSchema, caseResolveEnabledTypeNames, caseAttachRunTypeContract, caseNormalizeParsedNgnFields,
+     caseSpreadIndices, caseSliceBroadMixedEntries, caseResolveUsedFactCategories, caseFormatUsedFactCategoriesMd,
+     caseComposeSingleExportMd, casePacketToMarkdown, ngBuildWorksheetMd, nclexProKbMeta, nclexProConvertWorksheet,
+     nclexProConvertCaseStudy, nclexProConvertAnkiDeck, nclexProSyncFlashcardsToCloud, CaseQuestionTypesGrid,
+     CaseExportLayoutBar, CaseUsedCategoriesCard, AnkiNclexProSyncButtons, AnkiGenerator, NCLEXGenerator, CaseStudyGenerator).
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     Strictly blocks unchecked MCQ/format types in Case Studies (with All / NGN+SATA / Classic presets), aligns NGN Matrix/Trend
+     JSON Schema fields with validator expectations and plain-English audit diagnostics, rotates broad "All topics" multi-wave
+     runs across full-KB 4-topic clusters, adds explicit fact-freshness badges and strict 0-reuse anchor toggle, lists cited
+     fact categories in Case Answer Keys, consolidates warnings/errors/review appendices at the end by default (with toggle),
+     and adds E2E-encrypted Anki Cloze Flashcard sync + bidirectional fact/topic metadata for NCLEX Pro. -->
+<!-- v22.4 (2026-11-20): Non-Overlapping Multi-Wave Case Studies, Per-KB Used-Fact Ledger, & NCLEX Continuation Beyond 200
+     (genLedgerKbKey, genLedgerLoad, genLedgerRecord, genLedgerReset, genLedgerExcludeSet, genLedgerScopeStats,
+     GenLedgerControl, selectCaseFacts, selectCaseFactsMulti, caseRenderFactPacket, caseBuildPrompt,
+     caseBuildBatchTargets, caseEstimateWavePlan, caseRunBatchWithEnv, caseRunSingleWithEnv, ngBatchStart,
+     ngFocusPlan, kbForNCLEX, ngRunGeneratorWithEnv, NCLEXGenerator, CaseStudyGenerator).
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     Adds persistent per-KB used-fact tracking (separate NCLEX and Case ledgers by default with opt-in cross-tab
+     exclusion), dynamic multi-wave combined/single Case Study slicing with bounded background-only context anchors
+     when critical buckets (Look/Analyze/Treat) empty out, and NCLEX Generator continuation beyond 200 (up to 500
+     per run, primary New Worksheet keeping exclusions, plus secondary + Append button). -->
+<!-- v22.3 (2026-11-20): One-Click E2E-Encrypted Sync to Private Cloudflare NCLEX Pro Vault
+     (nclexProConvertWorksheet, nclexProConvertCaseStudy, nclexProConvertCasePacket, nclexProSyncToCloud,
+     NclexProSettingsField, NclexProSyncBanner, NgWorksheetPanel, NCLEXGenerator, CaseStudyGenerator, ConfigSidebar).
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     Adds session-only NCLEX Pro vault passphrase in Study Settings, allowlisted CSP connect-src origin,
+     and 1-click E2E AES-256-GCM sync + offline JSON export for generated NCLEX worksheets and unfolding
+     Case Studies / Packets (all 10 NGN/classic formats). -->
+<!-- v22.2 (2026-11-20): Deterministic Export-Time Master Deck Alignment Tags in 04 · Anki Generator
+     (ankiSanitizeSourceTag, ankiDefaultSuiteSourceTag, ankiComposeExportTags, ankiExportText, AnkiGenerator).
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     Adds optional export-only checkboxes for Source::Suite::<Course>_<Exam> (auto-derived from KB Course/Exam
+     metadata with inline override) and Always stamp Layer::RNCore (stamping Layer::RNCore even on pure RN-Core
+     KBs while preserving Layer::NPBridge on bridge-only notes) without mutating editable c.tags, lintAnkiCard,
+     ankiNumericAudit, Check against KB, or GizmoImporter. -->
+<!-- v22.1 (2026-11-19): Default Knowledge · extract Auto profile to Hydrogen · high.
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     Upgrades TOOL_PROFILE_DEFAULTS.knowledge from Hydrogen · medium to Hydrogen · high for completeness-critical
+     Knowledge Base extraction (existing saved browser profile overrides remain preserved until Reset to recommended). -->
+<!-- v22.0 (2026-11-19): Production Code-Review Remediation (Phases 1–6: C1–C6, H1–H24, M1–M20, L1–L8)
+     + Phase 7 Options A & B (Zero-External-Font Privacy Cleanup, Native Bounded PPTX ZIP Reader Replacing JSZip, & CDN Patch Bumps).
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     (1) CRITICAL & SECURITY HARDENING (C1–C6, H1–H9, H20, H22–H23, M2, M7, M16–M18): Fixes NCLEXToAnki ReferenceError crash,
+     NEIA alignment FAIL downgrade, clinical condition/drug merge collisions, NGN Bowtie pick wipe, DOMPurify boot/mount latch,
+     IndexedDB/recovery deadlocks, 2 ReDoS vectors, HEIC/PDF DoS limits, .gitignore export leaks, API-key redaction everywhere,
+     TSV/HTML/prototype hardening, AST free-identifier verifier gate, removes external Google Fonts links/CSP origins, replaces
+     unmaintained jszip@3.10.1 with a bounded native DecompressionStream('deflate-raw') ZIP central-directory reader (blocking
+     ZIP64/spoofed-EOCD/encrypted/bomb archives), and updates @babel/standalone (7.29.14) and marked (18.2.1) SRI pins.
+     (2) CLINICAL CORRECTNESS, PERFORMANCE & API MODERNIZATION (H5, H10–H19, H21, M1, M3–M6, M8–M15): Fixes Argon xhigh clamp,
+     card legibility, IV calculation units, NGN Trend/timing/grounding rules, Anki/Extractor/Converter data-loss bugs, image LRU OOM,
+     React context re-render fan-out, quadratic hot loops, hoists ~112 KB out of text/babel (~388 KB / 500 KB ceiling), wires
+     systemInstruction prefix caching, stream:true SSE keep-alives, responseJsonSchema, and CONTINUATION auto-resume.
+     (3) BEHAVIORAL VERIFICATION, CLEANUP & DOC SYNC (H24, M19–M20, L1–L8): Adds live behavioral coverage across all 10 *WithEnv
+     orchestrators, DOMPurify fallback/halt, fake-IndexedDB lifecycle, interactive CaseRenderer NGN widgets, and CourseAnalyzer ->
+     KnowledgeBaseBuilder handoff; removes dead code, consolidates shared helpers, quarantines 8 historical audit scripts, and syncs
+     Prompts.md (25 constants + 5 dynamic builders), README.md, DECISIONS.md, DEVELOPMENT.md, and study guide docs. -->
+<!-- v21.10 (2026-11-18): Gemini 4 Neon Default Model Migration (gemini-4-neon with low/medium/high/xhigh Thinking Support)
+     + 01 · Course Analyzer Quick-Select Exam Presets & Automatic Exam-Type Tailoring Lens.
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     (1) GEMINI 4 NEON DEFAULT SLOT & THINKING LEVELS (MODEL_SETTINGS_SCHEMA_VERSION=3, MODEL_SETTINGS_DEFAULTS, loadModelSettings,
+     TOOL_PROFILE_DEFAULTS, geminiIsNeon, geminiGenerationConfig, ConfigSidebar, AnkiGenerator, App, tools/repo-checks.js, neia-retest.js):
+     Upgrades the second model slot from Argon (gemini-4-argon) to Gemini 4 Neon (gemini-4-neon, native default high, 65,536-token
+     synchronous output cap, supporting low/medium/high/xhigh). Unlocks the xhigh thinking pill across Neon profile rows, manual
+     Neon mode, and Anki source checker (still refusing/disabling xhigh only if a user manually types an argon model ID), upgrades
+     Priority synthesis from Argon medium to Neon high alongside NCLEX Generate, Case Studies, and Item Quality Audit (all Neon high),
+     and auto-migrates schemaVersion < 3 localStorage saves (upgrading untouched gemini-4-argon to gemini-4-neon and legacy argon/pro
+     profile rows to neon while preserving explicit custom model IDs).
+     (2) 01 · COURSE ANALYZER EXAM PRESET PILLS & TAILORING LENS (COURSE_ANALYZER_EXAM_PRESETS, caHasExamPreset, caToggleExamPreset,
+     caBuildExamTailoringHint, caRunAnalysisWithEnv, CourseAnalyzer): Adds 1-click multi-toggle preset pills (Exam 1–4, Final Exam,
+     HESI Specialty, HESI Comprehensive, ATI / NCLEX Review) synchronized with the freeform #ca-exam textbox so students can target
+     a single exam, HESI Comprehensive, or a combined target (e.g., "Exam 2 + HESI Comprehensive"), automatically injecting a matching
+     unit-vs-comprehensive tailoring lens into the Course Analyzer prompt. -->
+<!-- v21.9 (2026-11-18): 01 · Course Analyzer Tab (Syllabus & Lecture PPTX -> Knowledge Base 1-Click Sync) + Conservative
+     KB Retention Safeguards (Prioritize-Mode Tier-1 Safety Floor & Hardened Points Heading Parser).
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     (1) NEW 01 · COURSE ANALYZER TAB (COURSE_ANALYZER_PROMPT, COURSE_ANALYZER_JSON_SCHEMA, caInferFileRole, caNormalizeAnalysis,
+     caMergeAnalysisParts, caSegmentMaterials, caRunAnalysisWithEnv, CourseAnalyzer, CourseBriefCtx): Adds a dedicated curriculum
+     analysis tab under Source (01 · Course Analyzer -> 02 · Knowledge Base; default boot tab remains Knowledge Base) with its own
+     per-tool model profile (courseAnalyzer: Hydrogen medium). Reads uploaded syllabi, exam blueprints, and lecture PPTX/PDFs
+     locally (segmenting long decks on slide/page boundaries so zero slides are skipped), enforces one target exam at a time,
+     produces editable, 1-click-copyable conservative-retention blocks (Overarching Concepts, Outcomes, atomic concept-grouped
+     Points with the safety catch-all bullet, additive Additional Context with contrasting pairs & 4-pillar exam traps, plus
+     Source Coverage Report), and syncs all 4 blocks, Course/Exam, conservative KB settings, and checkbox-selected lecture decks
+     straight into Knowledge Base Step 01 via CourseBriefCtx without re-rendering unrelated tabs.
+     (2) CONSERVATIVE TIER-1 SAFETY FLOOR IN PRIORITIZE MODE (kbBuildFocusBlock, KnowledgeBaseBuilder #kb-keep-safety-t1):
+     Defaults ON (preserveSafetyTier=true) so narrow Focus Outcomes/Points never silently demote unmentioned drugs, doses, routes,
+     hold parameters, antidotes, critical lab thresholds, or safety warnings down to Tier 3; retains explicit opt-out checkbox.
+     (3) HARDENED POINTS HEADING DETECTION (parseAndNumberPoints): Skips parenthesized/punctuated colon headers, bracket/rule
+     dividers, and plain unbulleted short concept headers directly above bulleted/reset-numbered blocks so analyzer concept titles
+     never become orphan P# IDs, while keeping plain unbulleted point lists and lines with doses/operators intact.
+     (4) SUB-500 KB BABEL HEADROOM: Hoists pure export, worksheet-assembly, batch-queue, and file-reader helpers into the plain
+     script block so the text/babel script block remains safely below the 500,000-byte ceiling with all 9 tools mounted. -->
+<!-- v21.8 (2026-11-18): Digital Library (concept sort) 15-Resource Integration — Textbook Role Precedence Fix, Zero-Click
+     Step 01 Bridge Role / Overarching Giddens Concept / Q-Bank Advisory Drop Inference, 04 · NCLEX Extractor Split Q&A Bookmark
+     Auto-Fill, Lehne TOC Callout Classification, and APRN-to-RN Prescribing Firewall Guardrails.
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     (1) 15-RESOURCE CONCEPT SORT CATALOG & ROLE PRECEDENCE (kbDetectConceptSortQBank, kbSuggestTextbookRole, KB_SOURCE_ROLE_GUIDE,
+     tools/pdf-toc-slice.js): Maps all 15 Digital Library (concept sort) resources and authors — 7 core reading resources (Giddens,
+     Porth/Norris, Jarvis & Eckhardt, McCuistion et al., Lehne/Rosenthal & Burchum, Saunders/Silvestri, Mark Klimek) and 8 Q&A
+     practice banks (Davis Fundamentals/Nugent & Vitale, Davis Med-Surg/Colgrove, Davis Pharm/Colgrove & Doherty, Davis Psych/Curtis &
+     Fegley, Davis Maternal/De Sevo, Davis Peds/Richardson, Saunders Q&A 9e/Silvestri et al., LaCharity PDA/LaCharity, Hosler &
+     Kumagai) — evaluating explicit filename/author tokens before generic TOC "pathophysiology" hits so Lehne's Pharmacotherapeutics
+     resolves deterministically to pharm-bridge instead of patho-bridge while keeping non-Q&A Appendices/Guidelines as reading sources.
+     (2) ZERO-CLICK CONCEPT SORT DROP & Q-BANK GUARDRAIL (kbInferUploadDropMeta, kbMergeConceptInput, KnowledgeBaseBuilder,
+     nclexMatchSplitTocSpans, nclexInspectPdfSplitLayout, NCLEXExtractor): Auto-assigns per-file Bridge roles on Step 01 drop ONLY for
+     unambiguous bridge textbook filenames (Lehne -> pharm-bridge, Porth -> patho-bridge, Jarvis -> exam-bridge; keeping Giddens,
+     Saunders, McCuistion, Klimek, and course slides on default RN Core), deduplicate-merges overarching Giddens concepts into
+     #kb-concepts, badges 04 - Practice Questions Q-bank drops in Step 01 with a 1-click removal action, and auto-populates Split Q&A
+     Question + Answer/Rationale page ranges from embedded PDF bookmarks when dropped into 04 · NCLEX Extractor.
+     (3) LEHNE HIGH-YIELD CALLOUT CLASSIFICATION (kbClassifyTocFeature): Recognizes plural Prototype Drugs, Black Box Warnings,
+     and Drugs to Avoid under prototype-drug, Key Prescribing Considerations, Patient-Centered Care Across the Life Span, and
+     Evaluating Treatment under nursing-process, and Key Points under key-concepts in Step 01 TOC Slicer and pdf-toc-slice.js.
+     (4) APRN-TO-RN PRESCRIBING FIREWALL (KB_PLATE_BRIDGE_RULES, KB_SOURCE_ROLE_GUIDE): Routes APRN-only prescribing mechanics
+     (prescriptive authority, outpatient initial dose-selection/step-up algorithms, 2nd/3rd-line add-on rationale) to
+     clinicalLayer:"bridge" (plateSlot:"gdmt-bridge") while protecting Black Box Warnings, antidotes, hold parameters,
+     required baseline/dynamic safety labs, and teratogenicity in RN Core.
+     v21.7 (2026-11-17): Next Generation NCLEX (NGN) Case Study Question Types — Bowtie, Matrix / Grid, Cloze (Drop-Down),
+     and Serial Trend in 06 · Clinical Case Study Generator. All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     (1) NGN AUTHORING & GROUNDING CONTRACT (CASE_NGN_TYPE_RULES, caseBuildPrompt, caseFactSufficiency): Adds non-frozen
+     CASE_NGN_TYPE_RULES and four toggleable NGN question types (Bowtie, Matrix, Cloze, Trend) to CaseStudyGenerator while
+     preserving 100% byte-identical prompt output when the four NGN flags are disabled, maintaining PRIORITY_ORDER_RULES,
+     CASE_QUESTION_RULES (4-Pillar distractor traps, anchor grounding, completeness), CASE_SLOPE_SYNC_RULES, RN/NP Bridge
+     firewall boundaries, and caseSplitSystemPrompt prefix caching.
+     (2) DETERMINISTIC NGN VALIDATION, TIMING, & SHUFFLING (caseShapeIssues, caseValidateNgnQuestion, validateCaseStudy,
+     validateStageTiming, caseAllFactIds, caseDifficultySignals, caseShuffleQuestion): Validates Bowtie 3-pool token counts
+     (4-5 actions [2 keys], 4 conditions [1 key], 4-5 parameters [2 keys]), Matrix 2-4 col x 3-6 row grids (single/multiple
+     cell keys + per-row rationales + warn-tier affirmative row numeric audit without false-flagging Contraindicated traps),
+     Cloze 2-4 contiguous {{D1}}..{{D4}} blanks (3-5 options/blank, 1 key/blank), and Trend 3-5 timepoint x 2-5 parameter
+     flowsheets (direct/combined/inference/instantiated threshold checks + presentedValues + stage-timing + Fact Inspector
+     provenance); Fisher-Yates shuffles Bowtie pools, Cloze blanks, Matrix rows, and Trend choices once at publication; and
+     keeps NEIA itemAudit scoped strictly to single-best-answer MCQ (marking NGN items honest N/A).
+     (3) INTERACTIVE NGN RENDERING & PRINT/PACKET EXPORTS (CaseStudyGenerator, CaseRenderer, caseFormatAnswerSummary,
+     caseToMarkdown): Renders interactive 3-column Bowtie chips, accessible Matrix radio/checkbox tables, inline Cloze
+     <select> menus, and Trend EHR flowsheet tables inside CaseRenderer while keeping the JSX Babel script well under
+     500,000 chars, and formats clean GFM student worksheets + Answer Keys across .md, PDF, Booklet, and Paired Case Packets.
+     v21.6 (2026-11-16): Production Code-Review Remediation (Steps 1–9) — PDF CLI DoS Hardening, Default store:false Privacy,
+     HEIC/AVIF Image Bomb Probing, Sub-500KB JSX Split, Gemini JSON Schema & SSE Idle Guardrails, CSP script-src & DOM Sanitizer
+     Fallback, IndexedDB Fast-Path CAS, WeakMap Allocation Caches, and Component Render Smoke Gate.
+     All 13 frozen prompt constants in prompt-baseline.json unchanged.
+     (1) PDF CLI & MANUAL SLICE HARDENING (tools/pdf-toc-slice.js, KnowledgeBaseBuilder.build): Caps FlateDecode metadata stream
+     decompression at 32 MB, validates Predictor Columns/Colors/BitsPerComponent bounds, scans >512 MB PDFs in 8 MB windows without
+     ERR_STRING_TOO_LONG crashes, deduplicates shared TOC/range helpers from canonical HTML, and validates manual Step 01 PDF slices
+     against getPdfDoc(f).numPages.
+     (2) GEMINI PRIVACY, SAFETY, & TRANSPORT (geminiRequest, SAFETY_SETTINGS, caseSplitSystemPrompt, responseJsonSchema): Defaults
+     store:false on GenerateContentRequest (with automatic 1-time HTTP 400 fallback for endpoints rejecting store), adds
+     HARM_CATEGORY_CIVIC_INTEGRITY (BLOCK_NONE), routes application/json replies cleanly under stream:true, tightens inter-frame SSE
+     idle timeout to 180s, hoists static Gizmo/i2a/Case rules into systemInstruction, and constrains JSON outputs via standard
+     lowercase responseJsonSchema (including modernized buildKbFactItemSchema).
+     (3) IMAGE SAFETY, CSP, SANITIZER FALLBACK, & CLI HARDENING (probeImageDimensions, cardValidateImageSafety, i2aFileKey,
+     i2aImagePayload, redactApiSecrets, tools/repo-checks.js, neia-retest.js, davis-transcribe-test.js): Probes ISO-BMFF ftyp/ispe
+     max-area dimensions for HEIC/HEIF/AVIF across a 512 KB header slice, guards >25 MB drops before arrayBuffer() and reuses <=14 MB
+     buffers via WeakMap so screenshots read once, enforces explicit CSP script-src, replaces cross-origin document.write DOMPurify
+     fallback with a DOM template loader and mount gate, unifies >=8-char + URI-encoded key redaction, and adds 900s CLI timeouts,
+     RetryInfo/Retry-After backoff, and 0600 report permissions.
+     (4) SUB-500KB JSX SPLIT, STORAGE/CACHE PERFORMANCE, & RENDER SMOKE (Nursing-Study-Suite v21.6.html, verify-repo.js): Moves pure
+     ES2020 domain modules and async batch runners into the native plain script block so the JSX Babel script stays <500 KB
+     with zero Babel generator deoptimization; cuts kbLoadPersisted to one JSON.stringify and kbSavePersisted to a KB_META_KEY digest
+     fast path; memoizes trap/allocation/case blobs and regexes via WeakMap; spawns full kbRunLanes width for single-chunk splits;
+     makes NCLEXToAnki deck/tags live-reactive; caps useCappedLog in one allocation; removes dead runPointAnchorHarness from HTML;
+     and upgrades verify-repo.js bootSmoke to render-smoke App, ConfigSidebar, FactInspectorDrawer, and all 8 TOOL_COMPONENTS.
+     v21.5 (2026-11-16): Retention-First P-LATE Exemplar, Taxonomic-Set & Bedside-Scale Rescue + Anki Zero-Skip Packing & Partial-Scope Guardrails.
+     13 frozen prompt constants enforced in prompt-baseline.json (KB_EXTRACTION_PROMPT + ANKI_MASTER_PROMPT carry the user-approved
+     Look vs. Analyze bedside functional exam and clinical scale boundary per docs/history/PLATE-v21.5-look-analyze-scales.diff;
+     all remaining 11 frozen hashes unchanged).
+     (1) BEDSIDE FUNCTIONAL EXAMS & CLINICAL SCALES IN LOOK (KB_EXTRACTION_PROMPT, ANKI_MASTER_PROMPT, kbCoerceEntityBucket,
+     normalizeKbEntities): Clarifies Look vs. Analyze so bedside sensory/cranial-nerve/neurovascular exams (Snellen, Romberg,
+     monofilament, capillary refill, 6 Ps) and clinical risk/severity scales (Braden, Morse, GCS, NRS/Wong-Baker) route
+     deterministically to Look (including standalone scoringTools flat-field derivation and 3-way entity bucket coercion).
+     (2) RETENTION-FIRST CONCEPT EXEMPLAR ANCHORS & TAXONOMIC SETS (KB_SOURCE_ANCHOR_RULES, KB_CONCEPT_CURRICULUM_RULES,
+     KB_EXAM_TRAP_RULES): Narrows KB_SOURCE_ANCHOR_RULES Rule 5 strictly to non-clinical filler while keeping demographic/age
+     risk cutoffs and specific hand-hygiene protocols; replaces lossy exemplar pruning in KB_CONCEPT_CURRICULUM_RULES Rule 3
+     with retention-first delta guidance, Minimum Exemplar Anchor, and single-chunk Part B Pass-2 visibility guard; tags parallel
+     classification sets (Types I-IV hypersensitivity, IgG-IgD, innate vs. active/passive immunity, COX-1/2, A-delta/C) as
+     conceptScope="differentiator" and trapRole="twin-cue"/"twin-rx-opposite"; and rescues pre-/post-procedure diagnostic
+     nursing safety checks (contrast eGFR/metformin, NPO/gag return, MRI metal screen, post-biopsy neurovascular checks) into Treat.
+     (3) LEGACY MEDICATION TOXICITY & BRIDGE DIFFERENTIATOR RESCUE (kbResolveLegacyAssessBucket, kbMigrateLegacyBucket,
+     kbBucketFacts, kbCoercePlateFields): Stops forcing 100% of legacy medication Assess facts into Analyze (keeping observable
+     bedside drug toxicities such as tinnitus, visual halos, angioedema, and respiratory depression in Look), gives pre-procedure
+     hold/safety rules precedence into Treat, and protects conceptScope="differentiator" plus active contrast/safety trapRoles
+     at Tier 1 when capBridgeTier is enabled.
+     (4) ANKI ZERO-SKIP C1-C3 PACKING & PARTIAL-SCOPE WARNING BANNER (AnkiGenerator kbAdapter, #anki-scope-mode): Replaces
+     card-layer filtering with ZERO-SKIP conversion and non-lossy c1-c3 multi-cloze packing, labels Full Coverage vs. Partial
+     Cram scope options clearly, and renders a live role="status" banner showing exact excluded entry/fact counts whenever a
+     partial cram mode or text filter is active.
+     v21.4 (2026-11-15): Local Textbook PDF TOC Inspector & Section Slicer in Step 01 + CLI Slicer + Gizmo Import Prompt Restoration & Back-Field Guardrails.
+     13 frozen prompt constants enforced in prompt-baseline.json (2 approved Gizmo constants added; all 11 prior frozen hashes unchanged).
+     (1) STEP 01 TEXTBOOK TOC INSPECTOR & SECTION SLICER (kbMergePageRanges, kbParsePageRanges, kbSuggestTextbookRole,
+     kbClassifyTocFeature, kbBuildTocTree, kbMatchTocNodes, kbResolveTocSelectionRanges, kbFormatTocSlicePlanMd,
+     kbResolvePdfDestPage, kbScanPrintedTocFallback, kbInspectPdfToc, kbSourceUnits, kbGroupUnits, KnowledgeBaseBuilder):
+     Adds a local, zero-API-call "Textbook TOC & section slicer" panel inside Step 01 · Knowledge Base that inspects PDF
+     bookmark outlines (or falls back to scanning printed Table of Contents pages with printed-to-PDF page offset estimation),
+     auto-detects textbook source role lenses (Saunders/Ignatavicius -> RN Core, Porth/McCance -> Patho Bridge, Jarvis/Bates ->
+     Exam / Diff Bridge, McCuistion/Lehne -> Pharm / GDMT Bridge), filters chapters/sections by exam exemplar keywords with
+     1-click presets (Select matches, + Abnormal Findings, + Nursing Process / Prototype boxes), and slices non-contiguous PDF
+     page ranges directly in-browser during Build Knowledge Base without extracting unselected pages.
+     (2) STANDALONE ZERO-DEPENDENCY CLI SLICER (tools/pdf-toc-slice.js): Inspects textbook PDFs from the command line across
+     both classic PDF 1.4 xref tables and PDF 1.5-1.7 compressed /Type /XRef + /Type /ObjStm streams (including PNG 10..15 and
+     TIFF 2 predictors, /PageLabels, /Outlines, /Names /Dests, and UTF-16BE titles) and outputs ready-to-paste page ranges.
+     (3) GIZMO IMPORT PROMPT RESTORATION & BACK-FIELD GUARDRAILS (GIZMO_DEFAULT_IMPORT_PROMPT, GIZMO_CONVERT_PROMPT,
+     GIZMO_LEGACY_IMPORT_PROMPT_V1, gizmoSanitizeBackNoBrackets, gizmoVerifyUnchangedProse, GizmoImporter): Restores
+     GIZMO_DEFAULT_IMPORT_PROMPT to the concise 4-line user prompt (auto-migrating cached verbose localStorage overrides),
+     promotes GIZMO_DEFAULT_IMPORT_PROMPT and GIZMO_CONVERT_PROMPT into prompt-baseline.json (13 frozen constants total), and
+     enforces deterministic post-processing that strips accidental [bracket] blanks on Back/Explanation fields and rejects
+     parenthetical abbreviation blanks while verifying 100% prose fidelity.
+     v21.3 (2026-11-14): Export-Time 4-Pillar Exam Trap Audit in Anki Extra (Always-Open Default + Collapsible Toggle).
+     All 11 frozen prompt constants unchanged.
+     (1) DETERMINISTIC 4-PILLAR TRAP AUDIT IN ANKI EXTRA (ankiTrapAuditIndex, ankiCardTrapAudit, ankiExportText,
+     AnkiReviewCard, AnkiGenerator): Appends a concise, source-grounded 4-Pillar Trap Audit ([1] Twin, [2] 1st vs. Rx,
+     [3] Hold / Never, [4] Slope — capped to 1 top RN-Core fact per pillar, omitting unstated pillars and skipping
+     multi-condition Topic::Contrast, Concept Overview, standalone entity, and non-trap notes) to the exported Extra
+     (Back Extra) field at .txt export time (and Anki Preview card backs after reveal) without mutating card.extra,
+     triggering false ankiNumericAudit warnings, or bloating Gizmo live-deck imports.
+     (2) ALWAYS-OPEN DEFAULT + DISPLAY & INCLUDE TOGGLES (includeTrapAudit, trapAuditMode): Enabled and Always open
+     (<br> multi-line block under #html:true) by default for zero-tap 2-second peripheral reinforcement on iOS AnkiMobile,
+     with both an Include/Exclude checkbox and an Always open vs. Collapsible (<details>) toggle.
+     v21.2 (2026-11-13): Multi-Select Source Role Checkboxes & Inline Role Reference Guide in Step 01 Knowledge Base Intake.
+     All 11 frozen prompt constants unchanged.
+     (1) MULTI-SELECT SOURCE ROLES (kbNormalizeSourceRoles, kbToggleSourceRole, kbBuildFocusBlock, kbCoercePlateFields,
+     mergeLatteParts): Replaces the single-select Step 01 role dropdown with multi-select checkboxes (both default roles and
+     per-file chips) so combined study packets or multi-lens textbook chapters can activate any combination of RN Core, Patho
+     Bridge, Exam / Diff Bridge, and Pharm / GDMT Bridge in a single build. When RN Core is selected alongside Bridge lens(es),
+     standard bedside/safety facts remain in RN Core while explicitly tagged mechanism/exam/GDMT bridge nuances file under
+     collapsible NP Bridge sections; when only Bridge roles are selected, untagged non-safety facts default to NP Bridge.
+     (2) INLINE ROLE BREAKDOWN (KB_SOURCE_ROLE_GUIDE, KnowledgeBaseBuilder): Displays a plain-English breakdown directly next
+     to each checkbox in Step 01 explaining what books/materials belong in RN Core vs. Patho Bridge vs. Exam / Diff Bridge vs.
+     Pharm / GDMT Bridge.
+     (3) PRIORITY ANALYZER FULL ALIGNMENT (PRIORITY_ORDER_RULES, paBuildExtractPrompt, paBuildSynthPrompt,
+     NCLEX_PLATE_TRAP_RULES, CASE_SLOPE_SYNC_RULES): Carries B1 Organ Hierarchy (brain > lung > heart > liver > kidney >
+     pancreas on the qualifier's organ) and LOC vs. AIRWAY special precedence into PRIORITY_ORDER_RULES, adds deceptive
+     pseudo-improvement (e.g., silent chest, abrupt perforation pain relief) under UNSTABLE across Stage 1/2 Priority and
+     PRIORITY_ORDER_RULES, and explicitly subordinates NCLEX_PLATE_TRAP_RULES and CASE_SLOPE_SYNC_RULES to PRIORITY_ORDER_RULES
+     so crisis rescue prescriptions (R1/R2) and gating assessments (R8) are never overridden by "hands-first" shortcuts.
+     (4) NGN Q1-Q6 STUDY VIEW SUB-SECTION ORDER (renderKBMarkdown): Orders Treat as (1) Priority Bedside & Safe-Administration
+     Actions -> (2) Pharmacology, Hold Rules & Provider Orders, and Educate as (1) Evaluate — Expected vs. Worsening Trends ->
+     (2) Educate — Discharge & Self-Management to match the acute-to-discharge clinical sequence.
+     v21.1 (2026-11-13): Concept-Curriculum x P-LATE Deep Intertwining — Sibling Exemplar P-LATE Matrix, Standalone
+     Medication/Diagnostic Auto-Linking in Single-Condition Cases & NCLEX Batches, Interrelated Concept Cascade Framing,
+     and 1-Click Concept Assignment in Step 6 Concept Audit. All 11 frozen prompt constants unchanged.
+     (1) SIBLING EXEMPLAR P-LATE MATRIX (kbProjectConceptMatrix, kbFormatConceptMatrixText, renderKBMarkdown): Automatically
+     assembles a cited side-by-side P/L/A/T/E comparison matrix at the foot of every Overarching Concept Overview with >= 2
+     sibling exemplars in Study View, Markdown/PDF exports, and 1-click clipboard copy.
+     (2) STANDALONE MEDICATION & DIAGNOSTIC AUTO-LINKING (selectCaseFacts, caseRenderFactPacket, ngAllocateBatch): Pulls up
+     to 4 high-priority Analyze/Treat facts (hold rules, antidotes, contraindications, therapeutic/critical thresholds) from
+     standalone medication and diagnostic entries linked by direct clinical mention or parent Giddens concept into single-
+     condition Case Studies ([LINKED ENTITY: ...]) and NCLEX Generator batch SUPPORTING CONTEXT.
+     (3) INTERRELATED CONCEPT CASCADE FRAMING (caseBuildPrompt, CaseStudyGenerator): Adds 'cascade' ("Interrelated Concept
+     Cascade") alongside 'comorbid' and 'differential' for multi-entry cases (Stage 1 primary concept disruption -> Stage 2
+     interrelated concept complication -> Stage 3+ Pharm/Lab hold & trajectory evaluation), auto-enabling interrelated
+     concept links when selected on a Giddens concept scope while keeping single-entry prompts byte-identical.
+     (4) ONE-CLICK CONCEPT LINKING IN STEP 6 AUDIT (auditKbConcepts, kbAssignConditionConcept, KnowledgeBaseBuilder): Surfaces
+     both orphan exemplars and unlinked conditions in Step 6's Concept Curriculum Audit with 1-click concept assignment or
+     Concept Overview promotion directly in IndexedDB-persisted KB state (zero API calls).
+     v21.0 (2026-11-13): P-LATE (Triple-E) 5-Bucket Taxonomy Cutover, RN vs. NP Mechanism Bridge Layer, 4-Pillar &
+     Slope Red Flag Runtime Directives, Subtype-Balanced Case Fact Allocation, P-LATE Branding, and Case TDZ Fix.
+     (1) P-LATE (TRIPLE-E) TAXONOMY: Migrates the 6-bucket LATTE schema to the zero-overlap 5-bucket P-LATE framework
+     (Patho, Look, Analyze, Treat, Educate with evaluate subtype) across extraction, verification, Study View, Priority,
+     Anki (Nursing::PLATE::*), NCLEX Generator (PLATE::*), Case Studies, and Gizmo, while auto-migrating saved/imported
+     v15-v20 LATTE KBs losslessly via kbMigrateLegacyBucket.
+     (2) RN CORE vs. NP MECHANISM BRIDGE FIREWALL: Step 01 adds per-file source roles (rn, patho-bridge, exam-bridge,
+     pharm-bridge), KB_PLATE_BRIDGE_RULES (clinicalLayer: 'bridge', plateSlot), Tier-2 capping (capBridgeTier), and
+     default-OFF "Include NP Bridge facts" controls across Study View, Priority, Anki, NCLEX Generator, and Case Studies.
+     (3) 4-PILLAR DISTRACTOR & SLOPE RED FLAG ENGINEERING: Approves targeted updates to 5 frozen prompt constants
+     (KB_EXTRACTION_PROMPT, KB_VERIFY_PROMPT, ANKI_MASTER_PROMPT, NCLEX_GEN_PROMPT, NCLEX_DISTRACTOR_RULES; other 6
+     unchanged), injects non-frozen NCLEX_PLATE_TRAP_RULES and CASE_SLOPE_SYNC_RULES at runtime, and rebalances
+     selectCaseFacts / selectCaseFactsMulti to 15% P / 25% L / 20% A / 25% T / 15% E with Treat and Educate subtype
+     sub-quotas.
+     (4) BRANDING, LEGAL & BUG FIXES: Updates the suite mark and title to [P] P-LATE Study Suite, adds HESI®/Elsevier
+     and ATI® non-affiliation notices, and fixes the CaseStudyGenerator lazy-mount Temporal Dead Zone ReferenceError on
+     caseStudy.
+     Prior release history (v15.6–v20.3) is preserved verbatim in CHANGELOG.md.
+     Release history: CHANGELOG.md · decisions: DECISIONS.md · regression harness: latte-tests.js (enforced by verify-repo.js) · test-retest: neia-retest.js -->
+<!-- v15.3: crossorigin added (SRI-ready — paste the verified sha384 integrity attrs from
+     the changelog after a local hash check; applying unverified hashes would hard-block
+     every script). DOMPurify 3.4.16 loads through a no-downgrade chain: cdnjs, then the
+     SAME version from jsDelivr (which serves npm dist bytes verbatim, so one sha384 covers
+     both tags), and if both fail the page halts with a visible error via window.stop()
+     BEFORE the app can render anything unsanitized. v15's fallback-to-3.0.8 is gone: a
+     failed secure pin must never silently downgrade the XSS boundary.
+     v15.14: the "one sha384 covers both tags" claim was an ASSUMPTION and the fallback is
+     dead code if it is wrong — a failed cdnjs would then hit an SRI-blocked jsDelivr tag and
+     halt the app, in exactly the outage the fallback exists for. Measured 2026-09-11 and again
+     for 3.4.16 on 2026-09-24: both URLs serve 28,885 identical bytes, sha384-a7SzOxErzJ3ZpQz0zJ32d67dSitNzPcbfybc/ykU9KJhMgZkwqfSxlhhdJRS+XGL.
+     All eight pins on this page were re-hashed against their CDNs in the same pass and all
+     eight match. Re-run that check on any version bump; a wrong pin hard-blocks the script. -->
+<!-- v17.3: React 18.3.1 is the last 18.x line and still ships UMD builds; 19 dropped them, which this single-file
+     architecture depends on. 18.3.1 only adds warnings for APIs removed in 19 (none are used here). Both pins were
+     re-hashed from cdnjs on 2026-09-23. -->

@@ -226,20 +226,20 @@ async function runTests({ source, test = (name, value) => assert.ok(value, name)
 
   const realAppFixtureHtml = browserFixture.page({ hold: ['load'], local: browserFixture.syntheticKB('A') });
   t('Real-App browser fixture mounts shipped App and RemediationProbe without anchor drift',
-    realAppFixtureHtml.includes('<BootErrorBoundary><App/></BootErrorBoundary>') &&
+    realAppFixtureHtml.includes('React.createElement(BootErrorBoundary, null, React.createElement(App, null))') &&
     !realAppFixtureHtml.includes('SyntheticAnkiApp') &&
-    realAppFixtureHtml.includes('<RemediationProbe/>') &&
+    realAppFixtureHtml.includes('React.createElement(RemediationProbe, null)') &&
     !browserFixture.page({ label: '</script><script>bad</script>' }).includes('const remediationConfig={"label":"</script>'));
   t('Real-App browser fixture once() rejects missing and duplicate anchors',
     throws(() => browserFixture.once('duplicate duplicate', 'duplicate', 'replacement'), /exactly once/) &&
     throws(() => browserFixture.once('missing', 'absent', 'replacement'), /exactly once/));
   const resources = browserTests.approvedResources(realAppFixtureHtml);
-  t('Browser fixture approvedResources accounts for all 7 pinned CDN scripts, 2 PDF workers, and 0 external stylesheets',
-    resources.scripts.size === 7 && resources.workers.size === 2 && resources.styles.size === 0);
+  t('Browser fixture approvedResources confirms zero external CDN scripts, zero external PDF workers, and zero external stylesheets',
+    resources.scripts.size === 0 && resources.workers.size === 0 && resources.styles.size === 0);
   t('All four Anki browser fixtures build cleanly against the live suite HTML without anchor drift',
     [ankiFixture, ankiSourceReviewBrowser, ankiGenQualityBrowser, ankiV166Browser].every(mod => {
       const html = mod.page();
-      return html.includes('<BootErrorBoundary><SyntheticAnkiApp/></BootErrorBoundary>') && !html.includes('<RemediationProbe/>');
+      return html.includes('React.createElement(SyntheticAnkiApp, null)') && !html.includes('RemediationProbe');
     }));
   const liveToolIds = Array.from(source.matchAll(/\{id:'([^']+)',stage:'(?:source|plan|practice)',label:'[^']+',step:'[^']+',title:'([^']+)'/g), m => [m[1], m[2]]);
   t('visual-browser-tests tabs list matches all 9 shipped TOOLS in the rail',

@@ -7,6 +7,7 @@
 // (never inflating Babel compilation), cfg/K expose full v21.10 fields, and the local server enforces
 // GET-only, nosniff, and validated integer ports.
 const fs=require('fs'),http=require('http'),path=require('path');
+const esbuild=require('esbuild');
 const {resolveSuiteFile}=require('./repo-checks');
 const root=path.join(__dirname,'..');
 function once(source,old,next){if(source.split(old).length!==2)throw Error('Fixture anchor must occur once: '+old.slice(0,80));return source.replace(old,()=>next);}
@@ -63,9 +64,10 @@ function SyntheticAnkiApp(){
   </FactInspectorCtx.Provider></KnowledgeCtx.Provider></ConfigCtx.Provider>;
 }
 `;
-  source=once(source,'<script type="text/babel" data-presets="react">','<script>\n'+plainShim+'\n</script>\n<script type="text/babel" data-presets="react">');
-  source=once(source,'try{if(!window.React)throw new Error(',jsxApp+'\ntry{if(!window.React)throw new Error(');
-  source=once(source,'<BootErrorBoundary><App/></BootErrorBoundary>','<BootErrorBoundary><SyntheticAnkiApp/></BootErrorBoundary>');
+  const compiledApp=esbuild.transformSync(jsxApp,{loader:'jsx',jsx:'transform',jsxFactory:'React.createElement',jsxFragment:'React.Fragment',target:'es2022'}).code;
+  source=once(source,'<script id="suite-app">','<script>\n'+plainShim+'\n</script>\n<script id="suite-app">');
+  source=once(source,'try {\n  if (!window.React) throw new Error(',compiledApp+'\ntry {\n  if (!window.React) throw new Error(');
+  source=once(source,'React.createElement(App, null)','React.createElement(SyntheticAnkiApp, null)');
   return source;
 }
 if(require.main===module){

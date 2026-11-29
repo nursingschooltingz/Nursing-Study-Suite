@@ -9,6 +9,18 @@ Releases use the unified verifier for Babel parsing, regression assertions, prom
 
 ---
 
+## [24.0] — 2026-11-28
+
+**Path 2 Modular ESBuild Dual Output + Option C Dedicated Encrypted Cloudflare PWA + P0–P2 Production Hardening.** Splits the application source into clean domain and UI modules under `src/` built deterministically via `esbuild` (`scripts/build.mjs`) into BOTH (a) a strict-CSP minified Cloudflare Workers PWA (`cloudflare-app/`) with separate Vault v2 PBKDF2-600k/AES-256-GCM cloud sync across devices and (b) a self-contained standalone offline HTML backup (`Nursing-Study-Suite v24.0.html`) with zero `@babel/standalone`, zero external runtime CDNs, and self-hosted `react@18.3.1`, `react-dom@18.3.1`, `marked@15.0.12`, `dompurify@3.5.0`, and `pdfjs-dist@4.10.38` (>= `4.2.67`, closing CVE-2024-4367 at the library level). All 13 byte-frozen prompt constants in `prompt-baseline.json` are unchanged.
+
+### Architecture & Security
+
+- **Self-hosted runtime & zero `@babel/standalone` (Path 2).** Eliminates runtime JSX compilation, `'unsafe-eval'`, the 500 KB Babel deoptimization ceiling, and all external runtime CDNs (`cdnjs.cloudflare.com` and `cdn.jsdelivr.net`). Both `Nursing-Study-Suite v24.0.html` and `cloudflare-app/public/` run pre-compiled ES2022 JS and self-hosted `pdfjs-dist@4.10.38` ESM workers (while retaining `isEvalSupported: false` defense-in-depth).
+- **Dedicated Encrypted Study Suite Cloudflare Worker (Option C).** Adds `cloudflare-app/` with a separate Vault v2 passphrase (fail-closed HTTP `503` until initialized via `node scripts/set_passphrase.mjs`), Durable Object SQLite chunked encrypted storage for per-KB blobs, Generation Ledger, and non-secret Settings, dynamic exact-origin CSP, and authenticated `/api/config` for auto-filling `NCLEX_PRO_ORIGIN`. Your Gemini API key (`suite_key`) stays strictly in `sessionStorage` and is never uploaded to Cloudflare or persisted to `localStorage`.
+- **Production Hardening (P0–P2).** Adds Carbon `thinkingLevel` guards (`xhigh` rejected, `low`/`medium`/`high` explicit), O(N) cursor SSE parsing, per-hop continuation retries, per-key `store:false` cache scoping, safety-critical Bridge Tier-1 floor, `kbFactView` WeakMap witness caching, O(S) `cdDelta`/`cdInherit` clinicalData compaction, canonical trap tag alignment, null-prototype tombstones, 32 MB gunzip bomb cap, FSRS-7 dual-trace retrievability parity with NCLEX Pro (`< 1e-9` drift), PUT 401 key-cache eviction, `sessionStorage` redaction in `redactApiSecrets`, and block-ordered AST + non-empty fixture `bootSmoke` verification.
+
+---
+
 ## [23.4] — 2026-11-28
 
 Upgrades **NCLEX Pro** E2E cloud sync and FSRS weak-tag pull to **NCLEX Pro Vault v2** (`kdfVersion = 2`, domain-separated PBKDF2-SHA256 salts, endpoint-bound AES-256-GCM AAD, gzip-compressed sync blobs, `encVer: 2`, and non-negative integer `expectedRev` guards). All 13 byte-frozen prompt constants in `prompt-baseline.json` are unchanged.

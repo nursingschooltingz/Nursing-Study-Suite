@@ -24,8 +24,24 @@ try {
 } catch (error) {
   console.error(error.message); process.exit(2);
 }
-const S = fs.readFileSync(file, 'utf8');
-console.log('LATTE regression harness — testing: ' + file + ' (' + S.length.toLocaleString() + ' chars)\n');
+const S_SHIPPED = fs.readFileSync(file, 'utf8');
+// v24.0 (Path 2): Core scripts (#suite-boot, #suite-core) and all 13 frozen prompts are extracted verbatim from the
+// shipped HTML. For legacy JSX-source-inspecting assertions, splice the authored src/ui/*.jsx (proven deterministically
+// equivalent to #suite-app by `scripts/build.mjs --check` in verify-repo.js) into the harness view `S`.
+let S = S_SHIPPED;
+{
+  const path = require('path');
+  const uiDir = path.join(path.dirname(path.resolve(file)), 'src', 'ui');
+  const uiFiles = ['01-shared-components.jsx', '02-course-and-kb-tools.jsx', '03-priority-and-anki-tools.jsx', '04-nclex-and-case-tools.jsx', '05-app-shell.jsx'];
+  const appOpen = '<script id="suite-app">\n';
+  const appStart = S_SHIPPED.indexOf(appOpen);
+  const appEnd = appStart >= 0 ? S_SHIPPED.indexOf('\n</script>', appStart + appOpen.length) : -1;
+  if (appStart >= 0 && appEnd > appStart && uiFiles.every(f => fs.existsSync(path.join(uiDir, f)))) {
+    const authoredUi = uiFiles.map(f => fs.readFileSync(path.join(uiDir, f), 'utf8').trimEnd()).join('\n');
+    S = S_SHIPPED.slice(0, appStart + appOpen.length) + authoredUi + S_SHIPPED.slice(appEnd);
+  }
+}
+console.log('LATTE regression harness — testing: ' + file + ' (' + S_SHIPPED.length.toLocaleString() + ' chars)\n');
 
 let pass = 0, fail = 0;
 // v18.0 (review L45): only a real true passes. A truthy non-boolean (an object, a nonzero count, a forgotten await's
@@ -187,9 +203,8 @@ section('nclexSplitByQNum — choice runs');
   t('a five-choice select-all run is dropped, leaving two questions',
     NXO.nclexDropOptionRuns(sata).map(p => p.num).join(',') === '1,2');
 }
-// v18.0 (review M1): the browser compiles the app with the react preset only; without the attribute
-// @babel/standalone also ran preset-env (about 4 s per load) and the page ran ES5 code the gate never tested.
-t('v18.0: the app script asks Babel for the react preset only', S.split('type="text/babel"').length === 2 && S.includes('<script type="text/babel" data-presets="react">'));
+// v24.0 (Path 2): runtime @babel/standalone is eliminated; JSX is pre-compiled at build time into #suite-app.
+t('v24.0: JSX is pre-compiled into #suite-app with zero runtime Babel', !S.includes('type="text/babel"') && !S.includes('babel-standalone') && S.split('<script id="suite-app">').length === 2);
 // v18.0 (review M12, L17, L40): degenerate model output must not freeze the tab. Each input below took 7 to 80
 // seconds before; the bound is generous so a slow machine cannot fail it.
 {
@@ -2496,7 +2511,7 @@ section('v15.17 — approved rollback, historical examples and replay evidence')
   let partialRejected=false;try{buildAnkiExampleProposal(proposal.proposed.replace('Complete format examples (fictional; never source material for the generated deck):','Examples of desired compression:'));}catch(e){partialRejected=/anchors changed or are partially applied/.test(e.message);}
   t('partial example edits cannot silently regenerate an approved diff',partialRejected);
   const fixturePage=require('./tools/anki-browser-fixture').page();
-  t('browser fixture mounts real generator and blocks live network calls',fixturePage.includes('<AnkiGenerator/>')&&fixturePage.includes('window.fetch=()=>Promise.reject')&&fixturePage.includes('<SyntheticAnkiApp/>'));
+  t('browser fixture mounts real generator and blocks live network calls',fixturePage.includes('React.createElement(AnkiGenerator, null)')&&fixturePage.includes('window.fetch=()=>Promise.reject')&&fixturePage.includes('React.createElement(SyntheticAnkiApp, null)'));
   const evidence=ANKI.ankiRunEvidence({model:'synthetic',thinkingLevel:'low',snapshot:batch.snapshot,rawResponses:['complete response'],partialResponse:'partial',apiKey:'MUST-NOT-RETAIN',ctl:new AbortController()},'cancelled');
   t('interrupted evidence retains raw responses and cancellation status',evidence.status==='cancelled'&&evidence.rawResponses.length===1&&evidence.partialResponse==='partial');
   t('private replay evidence excludes credentials and mutable controllers',!JSON.stringify(evidence).includes('MUST-NOT-RETAIN')&&!('ctl' in evidence));
@@ -2653,18 +2668,20 @@ section('v15.14 — tier 3');
   // T3.7 — narrow by design. The value is connect-src; the omissions are the point.
   t('a CSP is present and pins where the page can send data',
     S.includes("connect-src 'self' blob: data: https://generativelanguage.googleapis.com"));
-  t('the application CSP preserves Babel startup and explicitly limits workers to verified Blobs',
+  t('the application CSP drops unsafe-eval and external CDNs and limits workers to self-hosted Blobs',
     /default-src 'none'/.test(S.match(/<meta http-equiv="Content-Security-Policy"[^>]*>/)[0]) &&
-    S.includes("script-src 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net blob:;") &&
+    S.includes("script-src 'unsafe-inline' blob:;") &&
+    !S.includes("'unsafe-eval'") &&
     S.includes('worker-src blob:'));
   t('object-src, base-uri and form-action are locked, since none of them is used at all',
     S.includes("object-src 'none'; base-uri 'none'; form-action 'none'"));
-  t('connect-src governs Gemini, the integrity-checked worker fetch, and user-configured NCLEX Pro Workers sync without hardcoded personal URLs', S.split('fetch(').length - 1 === 3 && S.includes('integrity:PDF_WORKER_INTEGRITY') && S.includes('https://*.workers.dev') && !S.includes('rn-study-vault'));
+  t('connect-src governs Gemini and user-configured Workers sync with zero external CDN fetches or hardcoded personal URLs',
+    S.includes('__SUITE_PDF_WORKER_URL__') && S.includes('https://*.workers.dev') && !S.includes('rn-study-vault') && !S.includes('cdnjs.cloudflare.com') && !S.includes('cdn.jsdelivr.net'));
   t('and still no form, object, embed or base tag to need the other three',
     !S.includes('<form') && !S.includes('<object') && !S.includes('<embed') && !S.includes('<base '));
-  // T3.8 — the shared DOMPurify hash was an assumption; it is now a measurement.
-  t('the shared SRI hash is recorded as measured, not assumed',
-    S.includes('Measured 2026-09-11 and again') && S.includes('for 3.4.16 on 2026-09-24: both URLs serve 28,885 identical bytes')); // v17.4: re-measured for DOMPurify 3.4.16
+  // T3.8 — self-hosted DOMPurify & pdfjs-dist 4.10.38 (>= 4.2.67) are bundled at build time (zero external CDN scripts).
+  t('self-hosted vendor runtime bundles DOMPurify and pdfjs-dist 4.10.38 with zero external CDN script tags',
+    S.includes('<script id="suite-vendor">') && S.includes('pdfjs-dist 4.10.38'));
 }
 {
   // T3.10 — a single-unit chunk used to return null, and the caller then discarded it.

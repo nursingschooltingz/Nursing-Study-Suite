@@ -206,14 +206,16 @@ module.exports=async function run(S,t){
     const meta=S.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/);
     const policy=new Map(meta[1].split(';').map(d=>d.trim().split(/\s+/)).filter(p=>p[0]).map(([k,...v])=>[k,v]));
     const style=policy.get('style-src')||[],font=policy.get('font-src')||[];
-    const sheets=[...S.matchAll(/<link\b[^>]*>/g)].map(m=>m[0]).filter(tag=>/rel="stylesheet"/.test(tag)).map(tag=>new URL(tag.match(/href="([^"]+)"/)[1]).origin);
+    const headOnly=S.slice(0,S.indexOf('</head>'));
+    const sheets=[...headOnly.matchAll(/<link\b[^>]*>/g)].map(m=>m[0]).filter(tag=>/rel="stylesheet"/.test(tag)).map(tag=>new URL(tag.match(/href="([^"]+)"/)[1]).origin);
+    const cssText=(headOnly.match(/<style>([\s\S]*?)<\/style>/)||[])[1]||'';
     const doc=new Function('escHtml','mdToSafeHtml',span(S,'function buildPrintDoc(','\n// Fallback when a popup blocker')+';return buildPrintDoc;')(
       s=>String(s),()=>'<p><a href="https://example.invalid/source">synthetic link</a></p>')('# synthetic','Synthetic title','');
     const screen=doc.slice(doc.indexOf('@media screen{'),doc.indexOf('@media print{'));
     return {
       [SEC[0]]:style.join(' ')==="'unsafe-inline'"&&font.join(' ')==="'none'"&&
-        (policy.get('default-src')||[]).join()==="'none'"&&(policy.get('script-src')||[]).join(' ')==="'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net blob:"&&(policy.get('object-src')||[]).join()==="'none'",
-      [SEC[1]]:sheets.length===0&&!/@font-face/.test(S)&&!/@import/.test(S)&&style.includes("'unsafe-inline'"),
+        (policy.get('default-src')||[]).join()==="'none'"&&(policy.get('script-src')||[]).join(' ')==="'unsafe-inline' blob:"&&(policy.get('object-src')||[]).join()==="'none'",
+      [SEC[1]]:sheets.length===0&&!/@font-face/.test(cssText)&&!/@import/.test(cssText)&&style.includes("'unsafe-inline'"),
       [SEC[2]]:/a\{text-decoration:underline;\}/.test(screen)&&doc.includes('a{color:#14161f;text-decoration:none;}')&&doc.includes('synthetic link'),
     };
   });
