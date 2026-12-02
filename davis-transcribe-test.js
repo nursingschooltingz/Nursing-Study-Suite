@@ -171,40 +171,64 @@ function createTranscriber(config, prompt, key, deps = {}) {
       ...(storeUnsupported ? {} : { store: false })
     };
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(String(config.model)) + ':generateContent';
-    let resp, retriedStore = false;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      await pace();
-      observation.attempts++;
-      const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(900000) : undefined;
-      try {
-        resp = await fetchFn(url, { method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-          body: JSON.stringify(body),
-          ...(signal ? { signal } : {}) });
-      } catch (fetchErr) {
-        if (attempt === 3) throw fetchErr;
-        await sleep(cliRetryDelayMs(null, null, config.retryms, attempt, rand));
+    let activeBody = body, text = '', finalCandidate = {}, finalBlockReason = '', mergedUsage = {};
+    for (let hop = 0; hop <= 3; hop++) {
+      let resp, retriedStore = false;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await pace();
+        observation.attempts++;
+        const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(900000) : undefined;
+        try {
+          resp = await fetchFn(url, { method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+            body: JSON.stringify(activeBody),
+            ...(signal ? { signal } : {}) });
+        } catch (fetchErr) {
+          if (attempt === 3) throw fetchErr;
+          await sleep(cliRetryDelayMs(null, null, config.retryms, attempt, rand));
+          continue;
+        }
+        if (resp.ok) break;
+        const errBody = typeof resp.json === 'function' ? await resp.json().catch(() => null) : null;
+        const errMsg = String((errBody && errBody.error && errBody.error.message) || '');
+        // v21.10 (Phase 5 M17): honor maxAttemptsPerOperation === 4 strictly (never attempt-- on store:false 400 fallback).
+        if (resp.status === 400 && activeBody.store === false && !retriedStore && /\bstore\b/i.test(errMsg)) {
+          storeUnsupported = true;
+          retriedStore = true;
+          delete body.store;
+          delete activeBody.store;
+          if (attempt < 3) continue;
+        }
+        // Do not copy an upstream error body into a report: it can echo request data.
+        if ((resp.status !== 429 && resp.status < 500) || attempt === 3) throw new Error('HTTP ' + resp.status);
+        await sleep(cliRetryDelayMs(errBody, resp.headers, config.retryms, attempt, rand));
+      }
+      const response = await resp.json(), candidate = (response.candidates || [])[0] || {};
+      finalCandidate = candidate;
+      finalBlockReason = (response.promptFeedback && response.promptFeedback.blockReason) || '';
+      const u = response.usageMetadata || {};
+      mergedUsage = {
+        ...mergedUsage, ...u,
+        promptTokenCount: (mergedUsage.promptTokenCount || 0) + (u.promptTokenCount || 0),
+        cachedContentTokenCount: (mergedUsage.cachedContentTokenCount || 0) + (u.cachedContentTokenCount || 0),
+        candidatesTokenCount: (mergedUsage.candidatesTokenCount || 0) + (u.candidatesTokenCount || 0),
+        thoughtsTokenCount: (mergedUsage.thoughtsTokenCount || 0) + (u.thoughtsTokenCount || 0),
+        totalTokenCount: (mergedUsage.totalTokenCount || 0) + (u.totalTokenCount || 0),
+      };
+      text += ((candidate.content || {}).parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+      if (candidate.finishReason === 'CONTINUATION' && candidate.continuationToken && hop < 3) {
+        activeBody = { ...activeBody, continuationToken: candidate.continuationToken };
         continue;
       }
-      if (resp.ok) break;
-      const errBody = typeof resp.json === 'function' ? await resp.json().catch(() => null) : null;
-      const errMsg = String((errBody && errBody.error && errBody.error.message) || '');
-      // v21.10 (Phase 5 M17): honor maxAttemptsPerOperation === 4 strictly (never attempt-- on store:false 400 fallback).
-      if (resp.status === 400 && body.store === false && !retriedStore && /\bstore\b/i.test(errMsg)) {
-        storeUnsupported = true;
-        retriedStore = true;
-        delete body.store;
-        if (attempt < 3) continue;
-      }
-      // Do not copy an upstream error body into a report: it can echo request data.
-      if ((resp.status !== 429 && resp.status < 500) || attempt === 3) throw new Error('HTTP ' + resp.status);
-      await sleep(cliRetryDelayMs(errBody, resp.headers, config.retryms, attempt, rand));
+      break;
     }
-    const response = await resp.json(), candidate = (response.candidates || [])[0] || {};
-    observation.finishReason = candidate.finishReason || '';
-    observation.usage = response.usageMetadata || {};
-    if (candidate.finishReason === 'MAX_TOKENS') throw new Error('Output truncated (MAX_TOKENS)');
-    const text = ((candidate.content || {}).parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+    observation.finishReason = finalCandidate.finishReason || '';
+    observation.usage = mergedUsage;
+    if (finalBlockReason) throw new Error('Prompt blocked (' + finalBlockReason + ')');
+    if (finalCandidate.finishReason === 'MAX_TOKENS') throw new Error('Output truncated (MAX_TOKENS)');
+    if (finalCandidate.finishReason && finalCandidate.finishReason !== 'STOP') {
+      throw new Error('Incomplete generation (' + finalCandidate.finishReason + ')');
+    }
     let transcript;
     try { transcript = JSON.parse(text); } catch { throw new Error('Response was not JSON'); }
     return validateTranscript(transcript);

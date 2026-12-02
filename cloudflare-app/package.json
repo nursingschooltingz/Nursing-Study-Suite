@@ -5,5 +5,8 @@
   "scripts": {
     "test": "node scripts/test-suite-worker.mjs",
     "passphrase": "node scripts/set_passphrase.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.170.0"
   }
 }

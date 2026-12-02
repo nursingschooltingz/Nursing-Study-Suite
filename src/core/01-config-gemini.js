@@ -635,7 +635,14 @@ function geminiOutputCap(model){return geminiIsNeon(model)?NEON_OUTPUT_CAP:gemin
 function geminiGenerationConfig(model,gc){
   const out=Object.assign({},gc),cap=geminiOutputCap(model),tc=out.thinkingConfig;
   const refuse=msg=>Object.assign(new Error(msg),{status:400,isFatal:true,retryable:false});
-  out.maxOutputTokens=Math.min(Number(out.maxOutputTokens)||cap,cap);
+  const requestedCap=Number(out.maxOutputTokens);
+  if(Number.isFinite(requestedCap)&&requestedCap>0){
+    // Never cap Argon/Carbon at <=32K because their reasoning tokens share maxOutputTokens.
+    const floor=(geminiIsArgon(model)||geminiIsCarbon(model))?Math.min(65536,cap):requestedCap;
+    out.maxOutputTokens=Math.min(Math.max(requestedCap,floor),cap);
+  }else{
+    out.maxOutputTokens=cap;
+  }
   if(tc!=null){
     if(typeof tc!=='object'||Array.isArray(tc))throw refuse('thinkingConfig must be an object.');
     if('thinkingBudget' in tc)throw refuse('thinkingBudget is never sent; set a thinking level of low, medium, high or xhigh instead.');
@@ -697,7 +704,8 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
   body.generationConfig=geminiGenerationConfig(model,body.generationConfig||{});
   const cap=body.generationConfig.maxOutputTokens,jsonMode=body.generationConfig.responseMimeType==='application/json';
   const hasOnUpdate=typeof onUpdate==='function',streaming=hasOnUpdate||Boolean(stream);
-  const streamIdleMs=Math.min(timeoutMs,180000);
+  // Keep >=15 min inter-frame SSE timeout for 128K long-decode calls (cap > 65536) while tightening short-task streams to 180s.
+  const streamIdleMs=cap>65536?timeoutMs:Math.min(timeoutMs,180000);
   // v18.0 (review L5): the model ID went into the URL unencoded. Settings now admit only MODEL_ID_RE IDs, which
   // encoding leaves unchanged; anything else can no longer alter the request path.
   const url=`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(String(model))}:${streaming?'streamGenerateContent?alt=sse':'generateContent'}`;
@@ -711,8 +719,11 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
     if(!next)return prev;
     if(!prev)return {...next};
     const sum=(a,b)=>(Number(a)||0)+(Number(b)||0);
-    // v22.6: accumulate cachedContentTokenCount across continuation hops so implicit prefix-cache hits stay visible in onMeta.
+    // v22.6 + v25.1: sum promptTokenCount & cachedContentTokenCount across continuation hops for billing parity (so cachedContentTokenCount never exceeds promptTokenCount) and record Hop 1's initialPromptTokenCount separately for context sizing.
+    const initPrompt=prev.initialPromptTokenCount!==undefined?prev.initialPromptTokenCount:(Number(prev.promptTokenCount)||0);
     return {...prev,...next,
+      initialPromptTokenCount:initPrompt,
+      promptTokenCount:sum(prev.promptTokenCount,next.promptTokenCount),
       candidatesTokenCount:sum(prev.candidatesTokenCount,next.candidatesTokenCount),
       thoughtsTokenCount:sum(prev.thoughtsTokenCount,next.thoughtsTokenCount),
       cachedContentTokenCount:sum(prev.cachedContentTokenCount,next.cachedContentTokenCount),
@@ -730,7 +741,7 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
     try{
       // Each retry owns a fresh preview for the retried hop (clearing to committedText when resuming a continuation hop).
       if(hasOnUpdate&&attempt){onUpdate(committedText);lastEmitted=committedText;}
-      // v21.10 (Phase 5 M6): transparently follow Gemini FinishReason.CONTINUATION + continuationToken hops (up to MAX_CONTINUATION_HOPS), omitting cumulative maxOutputTokens on continuation hops per API spec.
+      // v21.10 (Phase 5 M6) + v25.1: transparently follow Gemini FinishReason.CONTINUATION + continuationToken hops (up to MAX_CONTINUATION_HOPS), preserving generationConfig.maxOutputTokens across hops per Gemini 4 long-decode spec.
       while(true){
         let hopFinish=null,hopContToken=null,hopUsage=null;
         reader=null;readerDone=false;arm(timeoutMs);
@@ -773,8 +784,8 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
         };
         // v21.6 + v24.0: route plain application/json responses to resp.json() even when body.getReader exists.
         // Keep the full timeoutMs (900s) armed while waiting for the FIRST SSE chunk (Gemini 4 Neon/Hydrogen high/xhigh
-        // emits HTTP 200 SSE headers immediately, then thinks silently until the first frame); tighten to streamIdleMs
-        // (180s) only after frames begin arriving.
+        // emits HTTP 200 SSE headers immediately, then thinks silently until the first frame); switch to streamIdleMs
+        // (180s default, >=900s when cap > 65536) only after frames begin arriving.
         const isJsonCt=typeof resp.json==='function'&&/\bapplication\/json\b/i.test(String(resp.headers?.get?.('content-type')||''));
         if(streaming&&!isJsonCt&&(hasOnUpdate||resp.body?.getReader)){
           if(!resp.body?.getReader)throw Object.assign(new Error('Streaming response has no readable body.'),{incomplete:true});
@@ -798,7 +809,8 @@ async function geminiRequest(apiKey,model,body,{signal,retries=2,onUpdate,onMeta
         finish=hopFinish;usage=mergeUsage(usage,hopUsage);
         if(finish==='CONTINUATION'&&hopContToken&&contHops<MAX_CONTINUATION_HOPS){
           contHops++;
-          const nextGc={...(activeBody.generationConfig||{})};delete nextGc.maxOutputTokens;
+          // v25.1: preserve generationConfig.maxOutputTokens across continuation hops per Gemini 4 long-decode spec; omitting it reverts to the 65,536 default already spent on Hop 1.
+          const nextGc={...(activeBody.generationConfig||{})};
           activeBody={...activeBody,generationConfig:nextGc,continuationToken:hopContToken};
           committedText=text;committedUsage=usage;committedContHops=contHops;committedBody=activeBody;
           continue;
@@ -898,15 +910,50 @@ async function callGemini(apiKey,model,parts,opts={}){
 
 function extractJSON(text){
   const source=String(text||'');
-  // v17.3/v19.0/v21.6: try fenced blocks first (preferring ```json fences before untagged prose fences), track nested
-  // {/[ delimiters on an explicit stack so mismatched inner brackets fail cleanly, and retry line-start then inline [{[]
-  // spans outside already-failed balanced JSON spans so prose brackets ("Chunk [P1]: {\"ok\":1}") never block valid JSON.
-  const fences=[...source.matchAll(/```(json)?\s*([\s\S]*?)```/gi)];
-  const orderedFences=[...fences.filter(f=>f[1]),...fences.filter(f=>!f[1])];
-  for(const fence of orderedFences){try{return JSON.parse(fence[2].trim());}catch(e){}}
+  // Bounded root-truncation-aware JSON extractor:
+  // - Tries ```json fences before untagged fences, rejecting truncated root JSON instead of descending into inner fragments.
+  // - Preserves prose recovery (e.g. "Chunk [P1]: {\"ok\":1}" or "[1, First item\n{\"a\": 1}") via valid-JSON-prefix checks.
+  // - Bounds scans (MAX_SCANS) and total character steps (MAX_STEPS) so pathological inputs never stall O(N^2).
+  const ROOT_RE=/^(?:\{\s*(?:"|\})|\[\s*(?:\{|\[|"|\]|-?\d|true\b|false\b|null\b))/;
+  const MAX_SCANS=64;
+  const MAX_STEPS=Math.max(2000000,source.length*4);
+  let scans=0,steps=0;
+
+  const isValidJsonPrefix=(str,start)=>{
+    const tokRe=/\s+|"(?:\\.|[^"\\\r\n])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?![.eE\d])|true\b|false\b|null\b|[{}\[\]:,]/y;
+    let pos=start,afterVal=false;
+    while(pos<str.length){
+      if(++steps>MAX_STEPS)return false;
+      tokRe.lastIndex=pos;
+      const m=tokRe.exec(str);
+      if(!m){
+        const tail=str.slice(pos);
+        if(!afterVal&&(/^"(?:\\.|[^"\\\r\n])*\\?$/.test(tail)||tail==='-'||/^-?(?:0|[1-9]\d*)(?:\.(?:\d+(?:[eE][+-]?\d*)?)?|[eE][+-]?\d*)?$/.test(tail)||'true'.startsWith(tail)||'false'.startsWith(tail)||'null'.startsWith(tail))){
+          return true;
+        }
+        return false;
+      }
+      const tok=m[0];
+      pos=tokRe.lastIndex;
+      const c0=tok.charCodeAt(0);
+      if(c0<=32)continue;
+      if(tok==='{'||tok==='['){if(afterVal)return false;afterVal=false;}
+      else if(tok==='}'||tok===']'){afterVal=true;}
+      else if(tok===':'||tok===','){if(!afterVal)return false;afterVal=false;}
+      else{if(afterVal)return false;afterVal=true;}
+    }
+    return true;
+  };
+
   const scanFrom=(str,start)=>{
+    if(++scans>MAX_SCANS)throw Object.assign(new Error('Malformed JSON.'),{budgetExceeded:true});
+    let firstNonWs=start+1;
+    while(firstNonWs<str.length&&str.charCodeAt(firstNonWs)<=32)firstNonWs++;
+    const isRoot=ROOT_RE.test(str[start]+str.slice(firstNonWs,firstNonWs+16));
     const stack=[];let inStr=false,esc=false;
-    for(let i=start;i<str.length;i++){const ch=str[i];
+    for(let i=start;i<str.length;i++){
+      if(++steps>MAX_STEPS)throw Object.assign(new Error('Malformed JSON.'),{budgetExceeded:true});
+      const ch=str[i];
       if(esc){esc=false;continue;}
       if(inStr){if(ch==='\\')esc=true;else if(ch==='"')inStr=false;continue;}
       if(ch==='"'){inStr=true;continue;}
@@ -918,21 +965,56 @@ function extractJSON(text){
         if(stack.length===0){try{return JSON.parse(str.substring(start,i+1));}catch(e){throw Object.assign(new Error('Malformed JSON.'),{end:i});}}
       }
     }
+    if(isRoot&&isValidJsonPrefix(str,start))throw Object.assign(new Error('JSON truncated.'),{truncatedRoot:true});
     throw new Error('JSON truncated.');
   };
+
+  const fences=[...source.matchAll(/```(json)?\s*([\s\S]*?)```/gi)];
+  const orderedFences=[...fences.filter(f=>f[1]),...fences.filter(f=>!f[1])];
+  for(const fence of orderedFences){try{return JSON.parse(fence[2].trim());}catch(e){}}
+  let fenceTruncatedRoot=null;
   for(const fence of orderedFences){
-    const fb=fence[2],f0=fb.search(/[{[]/);
-    if(f0>=0){try{return scanFrom(fb,f0);}catch(e){}}
+    const fb=fence[2].trimEnd(),f0=fb.search(/[{[]/);
+    if(f0>=0){
+      try{return scanFrom(fb,f0);}
+      catch(e){if(e.truncatedRoot&&!fenceTruncatedRoot)fenceTruncatedRoot=e;}
+    }
   }
+  if(fenceTruncatedRoot)throw fenceTruncatedRoot;
+
   const first=source.search(/[{[]/);
   if(first<0)throw new Error('No JSON found.');
   let failure,skipUntil=-1;
-  try{return scanFrom(source,first);}catch(e){failure=e;if(Number.isInteger(e.end))skipUntil=e.end;}
-  for(const m of source.matchAll(/(?:^|\n)[ \t]*[{[]/g)){const at=m.index+m[0].length-1;if(at>first){try{return scanFrom(source,at);}catch(e){}}}
+  const tried=new Set([first]);
+  try{return scanFrom(source,first);}
+  catch(e){
+    if(e.truncatedRoot)throw e;
+    failure=e;
+    if(Number.isInteger(e.end))skipUntil=e.end;
+  }
+  for(const m of source.matchAll(/(?:^|\n)[ \t]*[{[]/g)){
+    const at=m.index+m[0].length-1;
+    if(at<=first||at<=skipUntil||tried.has(at))continue;
+    if(scans>=MAX_SCANS||steps>=MAX_STEPS)break;
+    tried.add(at);
+    try{return scanFrom(source,at);}
+    catch(e){
+      if(e.truncatedRoot)throw e;
+      if(e.budgetExceeded)break;
+      if(Number.isInteger(e.end)&&e.end>skipUntil)skipUntil=e.end;
+    }
+  }
   for(const m of source.matchAll(/[{[]/g)){
     const at=m.index;
-    if(at<=skipUntil||at<=first)continue;
-    try{return scanFrom(source,at);}catch(e){if(Number.isInteger(e.end)&&e.end>skipUntil)skipUntil=e.end;}
+    if(at<=skipUntil||at<=first||tried.has(at))continue;
+    if(scans>=MAX_SCANS||steps>=MAX_STEPS)break;
+    tried.add(at);
+    try{return scanFrom(source,at);}
+    catch(e){
+      if(e.truncatedRoot)throw e;
+      if(e.budgetExceeded)break;
+      if(Number.isInteger(e.end)&&e.end>skipUntil)skipUntil=e.end;
+    }
   }
   throw failure;
 }

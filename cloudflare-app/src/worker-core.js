@@ -149,12 +149,14 @@ export async function readBoundedText(request, maxBytes) {
 }
 
 function bytesToBase64(u8) {
-  let bin = '';
-  const CHUNK = 0x8000;
+  if (!u8 || !u8.length) return '';
+  // Encode in 3-byte-aligned blocks so btoa() emits zero intermediate '=' padding and never allocates one giant UTF-16 binary string.
+  const CHUNK = 3 * 8192;
+  const parts = [];
   for (let i = 0; i < u8.length; i += CHUNK) {
-    bin += String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK));
+    parts.push(btoa(String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK))));
   }
-  return btoa(bin);
+  return parts.join('');
 }
 
 export class SuiteVaultCore {
@@ -326,7 +328,7 @@ export class SuiteVaultCore {
     }));
   }
 
-  putBlob(blobKey, { kind, kbId = null, payload, labelEnc = null, expectedRev = null, forceReset = false, meta = {} }) {
+  putBlob(blobKey, { kind, kbId = null, payload, labelEnc = null, expectedRev = null, forceReset = false, meta = {}, conflictMode = 'full' }) {
     return this.storage.transactionSync(() => {
       const existing = this.sql.exec(
         'SELECT rev, updated_at, label_enc FROM vault_blobs WHERE blob_key = ?',
@@ -335,10 +337,19 @@ export class SuiteVaultCore {
       const curRev = existing.length ? Number(existing[0].rev) || 0 : 0;
 
       if (!forceReset) {
-        if (expectedRev === null || expectedRev === undefined || !Number.isInteger(expectedRev) || expectedRev < 0) {
+        if (expectedRev === null || expectedRev === undefined || !Number.isSafeInteger(expectedRev) || expectedRev < 0) {
           return { error: 'expectedRev (non-negative integer) or forceReset:true is required', status: 400 };
         }
         if (expectedRev !== curRev) {
+          if (conflictMode === 'meta') {
+            return {
+              conflict: true,
+              status: 409,
+              current: existing.length
+                ? { rev: curRev, updatedAt: existing[0].updated_at || null, labelEnc: existing[0].label_enc || null }
+                : { rev: 0, updatedAt: null, labelEnc: null },
+            };
+          }
           const current = this.getBlob(blobKey);
           return {
             conflict: true,
@@ -359,13 +370,13 @@ export class SuiteVaultCore {
 
       const nextRev = curRev + 1;
       const nowIso = new Date().toISOString();
-      const chunks = [];
-      for (let i = 0; i < payload.length; i += MAX_SQLITE_CHUNK_CHARS) {
-        chunks.push(payload.slice(i, i + MAX_SQLITE_CHUNK_CHARS));
-      }
       this.sql.exec('DELETE FROM vault_chunks WHERE blob_key = ?', blobKey);
-      for (let i = 0; i < chunks.length; i++) {
-        this.sql.exec('INSERT INTO vault_chunks (blob_key, chunk_idx, data) VALUES (?, ?, ?)', blobKey, i, chunks[i]);
+      let chunkCount = 0;
+      for (let i = 0; i < payload.length; i += MAX_SQLITE_CHUNK_CHARS) {
+        this.sql.exec(
+          'INSERT INTO vault_chunks (blob_key, chunk_idx, data) VALUES (?, ?, ?)',
+          blobKey, chunkCount++, payload.slice(i, i + MAX_SQLITE_CHUNK_CHARS)
+        );
       }
       this.sql.exec(
         `INSERT INTO vault_blobs (blob_key, kind, kb_id, rev, updated_at, size_chars, chunk_count, label_enc, meta_json)
@@ -377,9 +388,9 @@ export class SuiteVaultCore {
            chunk_count = excluded.chunk_count,
            label_enc = excluded.label_enc,
            meta_json = excluded.meta_json`,
-        blobKey, kind, kbId, nextRev, nowIso, payload.length, chunks.length, labelEnc || null, JSON.stringify(meta || {})
+        blobKey, kind, kbId, nextRev, nowIso, payload.length, chunkCount, labelEnc || null, JSON.stringify(meta || {})
       );
-      return { ok: true, rev: nextRev, updatedAt: nowIso, size: payload.length, chunks: chunks.length };
+      return { ok: true, rev: nextRev, updatedAt: nowIso, size: payload.length, chunks: chunkCount };
     });
   }
 
@@ -442,6 +453,7 @@ const NCLEX_PROXY_ROUTES = Object.freeze({
   '/api/meta': new Set(['GET']),
   '/api/ai-bank': new Set(['GET', 'PUT']),
   '/api/ai-flashcards': new Set(['GET', 'PUT']),
+  '/api/ai-kb': new Set(['GET', 'PUT']),
   '/api/progress': new Set(['GET']),
 });
 const MAX_NCLEX_PROXY_PUT_BYTES = Math.round(6.5 * 1024 * 1024);
@@ -490,7 +502,18 @@ export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fet
 
       // All remaining /api/* endpoints require verified X-Vault-Token (fail-closed 503 if AUTH_TOKEN_HASH unset)
       const auth = await verifyRequestAuth(request, env, stub);
-      if (!auth.ok) return auth.response;
+      if (!auth.ok) {
+        if (pathname.startsWith('/api/nclex-proxy/')) {
+          const h = new Headers(auth.response.headers);
+          h.set('X-Proxy-Source', 'suite-auth');
+          return new Response(auth.response.body, {
+            status: auth.response.status,
+            statusText: auth.response.statusText,
+            headers: h,
+          });
+        }
+        return auth.response;
+      }
 
       // Admin salt initialization / rotation (authenticated with active AUTH_TOKEN_HASH!)
       if (pathname === '/api/admin/init-salts' && request.method === 'POST') {
@@ -498,9 +521,12 @@ export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fet
         if (!read.ok) return jsonResponse({ error: read.error }, read.status, env);
         let body;
         try { body = JSON.parse(read.text); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, env); }
-        const authSalt = String(body && body.authSalt || '').trim();
-        const encSalt = String(body && body.encSalt || '').trim();
-        const iterations = Number(body && body.iterations);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return jsonResponse({ error: 'JSON object body required.' }, 400, env);
+        }
+        const authSalt = String(body.authSalt || '').trim();
+        const encSalt = String(body.encSalt || '').trim();
+        const iterations = Number(body.iterations);
         if (!isValidBase64(authSalt) || !isValidBase64(encSalt) || authSalt === encSalt) {
           return jsonResponse({ error: 'authSalt and encSalt must be distinct valid base64 values (>=16 bytes).' }, 400, env);
         }
@@ -533,27 +559,50 @@ export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fet
         const upstreamHeaders = new Headers({ Accept: 'application/json' });
         const nclexToken = request.headers.get('X-Nclex-Vault-Token');
         if (nclexToken) upstreamHeaders.set('X-Vault-Token', nclexToken);
-        let bodyText;
+        let bodyBytes;
         if (request.method === 'PUT') {
-          const read = await readBoundedText(request, MAX_NCLEX_PROXY_PUT_BYTES);
+          const read = await readBoundedBytes(request, MAX_NCLEX_PROXY_PUT_BYTES);
           if (!read.ok) return jsonResponse({ error: read.error }, read.status, env);
-          bodyText = read.text;
+          bodyBytes = read.bytes;
           upstreamHeaders.set('Content-Type', 'application/json');
         }
-        const upstreamRes = await fetchImpl(`${nclexOrigin}${subPath}`, {
+        // v25.0 + v25.1: Cloudflare workerd rejects redirect:'error' unless fetch_redirect_error is enabled; use redirect:'manual', fail closed on 3xx, enforce a 25s timeout, forward raw bytes, tag X-Proxy-Source, and map upstream timeouts/network failures to 504/502.
+        const upstreamInit = {
           method: request.method,
           headers: upstreamHeaders,
-          body: bodyText,
-          redirect: 'error',
-        });
-        const respText = await upstreamRes.text();
-        return new Response(respText, {
+          body: bodyBytes,
+          redirect: 'manual',
+        };
+        if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+          upstreamInit.signal = AbortSignal.timeout(25000);
+        }
+        let upstreamRes;
+        try {
+          upstreamRes = await fetchImpl(`${nclexOrigin}${subPath}`, upstreamInit);
+        } catch (upErr) {
+          const isTimeout = Boolean(upErr && (upErr.name === 'TimeoutError' || upErr.name === 'AbortError'));
+          return jsonResponse(
+            { error: isTimeout ? 'Upstream NCLEX Pro request timed out.' : 'Could not reach upstream NCLEX Pro Worker.' },
+            isTimeout ? 504 : 502,
+            env,
+            { 'X-Proxy-Source': 'nclex-upstream' }
+          );
+        }
+        if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+          try { await upstreamRes.body?.cancel?.(); } catch {}
+          return jsonResponse({ error: 'Upstream NCLEX Pro redirect rejected.' }, 502, env, { 'X-Proxy-Source': 'nclex-upstream' });
+        }
+        const outHeaders = {
+          'Content-Type': upstreamRes.headers.get('Content-Type') || 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Proxy-Source': 'nclex-upstream',
+          ...secHeaders,
+        };
+        const retryAfter = upstreamRes.headers.get('Retry-After');
+        if (retryAfter) outHeaders['Retry-After'] = retryAfter;
+        return new Response(upstreamRes.body, {
           status: upstreamRes.status,
-          headers: {
-            'Content-Type': upstreamRes.headers.get('Content-Type') || 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-            ...secHeaders,
-          },
+          headers: outHeaders,
         });
       }
 
@@ -582,6 +631,7 @@ export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fet
         }
         if (request.method === 'PUT') {
           const ct = String(request.headers.get('Content-Type') || '').toLowerCase();
+          const conflictMode = String(request.headers.get('X-Conflict-Mode') || '').trim().toLowerCase() === 'meta' ? 'meta' : 'full';
           let payload, labelEnc, expectedRev, forceReset, encVer;
           if (ct.startsWith('application/octet-stream')) {
             // Dual wire-protocol support: raw binary ciphertext cuts upload size ~33% and avoids JSON.parse RAM spikes.
@@ -590,10 +640,13 @@ export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fet
             if (!read.ok) return jsonResponse({ error: read.error }, read.status, env);
             if (read.bytes.byteLength < 29) return jsonResponse({ error: 'Invalid encrypted KB payload.' }, 400, env);
             payload = bytesToBase64(read.bytes);
+            read.bytes = null;
             const rawLabel = request.headers.get('X-Label-Enc');
             labelEnc = typeof rawLabel === 'string' && rawLabel ? rawLabel : null;
-            const rawRev = request.headers.get('X-Expected-Rev');
-            expectedRev = rawRev !== null && rawRev !== '' && Number.isInteger(Number(rawRev)) ? Number(rawRev) : null;
+            const rawRevHeader = request.headers.get('X-Expected-Rev');
+            const trimmedRev = rawRevHeader === null ? '' : rawRevHeader.trim();
+            const parsedRev = /^\d+$/.test(trimmedRev) ? Number(trimmedRev) : null;
+            expectedRev = Number.isSafeInteger(parsedRev) ? parsedRev : null;
             forceReset = request.headers.get('X-Force-Reset') === 'true';
             encVer = Number(request.headers.get('X-Enc-Ver')) || 2;
           } else {
@@ -601,10 +654,13 @@ export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fet
             if (!read.ok) return jsonResponse({ error: read.error }, read.status, env);
             let body;
             try { body = JSON.parse(read.text); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, env); }
-            payload = body && body.payload;
-            labelEnc = body && typeof body.labelEnc === 'string' ? body.labelEnc : null;
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
+              return jsonResponse({ error: 'JSON object body required.' }, 400, env);
+            }
+            payload = body.payload;
+            labelEnc = typeof body.labelEnc === 'string' ? body.labelEnc : null;
             expectedRev = body.expectedRev;
-            forceReset = Boolean(body.forceReset);
+            forceReset = body.forceReset === true;
             encVer = Number(body.encVer) || 2;
           }
           if (!isValidBase64(payload) || payload.length > MAX_KB_PAYLOAD_BYTES) {
@@ -621,6 +677,7 @@ export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fet
             expectedRev,
             forceReset,
             meta: { encVer },
+            conflictMode,
           });
           if (res.conflict) return jsonResponse({ error: 'Conflict', conflict: true, current: res.current }, 409, env);
           if (res.error) return jsonResponse({ error: res.error }, res.status || 400, env);
@@ -646,11 +703,15 @@ export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fet
           return jsonResponse({ ok: true, rev: item.rev, updatedAt: item.updatedAt, payload: item.payload }, 200, env);
         }
         if (request.method === 'PUT') {
+          const conflictMode = String(request.headers.get('X-Conflict-Mode') || '').trim().toLowerCase() === 'meta' ? 'meta' : 'full';
           const read = await readBoundedText(request, spec.maxBytes + 16 * 1024);
           if (!read.ok) return jsonResponse({ error: read.error }, read.status, env);
           let body;
           try { body = JSON.parse(read.text); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, env); }
-          const payload = body && body.payload;
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return jsonResponse({ error: 'JSON object body required.' }, 400, env);
+          }
+          const payload = body.payload;
           if (!isValidBase64(payload) || payload.length > spec.maxBytes) {
             return jsonResponse({ error: `Invalid or oversized ${spec.kind} payload.` }, 400, env);
           }
@@ -658,8 +719,9 @@ export async function handleWorkerFetch(request, env, fetchImpl = globalThis.fet
             kind: spec.kind,
             payload,
             expectedRev: body.expectedRev,
-            forceReset: Boolean(body.forceReset),
+            forceReset: body.forceReset === true,
             meta: { encVer: Number(body.encVer) || 2 },
+            conflictMode,
           });
           if (res.conflict) return jsonResponse({ error: 'Conflict', conflict: true, current: res.current }, 409, env);
           if (res.error) return jsonResponse({ error: res.error }, res.status || 400, env);

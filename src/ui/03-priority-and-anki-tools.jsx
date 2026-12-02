@@ -283,8 +283,15 @@ function AnkiGenerator(){
   const [includeSuiteSourceTag,setIncludeSuiteSourceTag]=useState(false);
   const [suiteSourceTagOverride,setSuiteSourceTagOverride]=useState('');
   const [alwaysStampRnCore,setAlwaysStampRnCore]=useState(false);
+  // v25.1: opt-in Quarter hierarchical export tag (defaults OFF for byte-identical legacy .txt exports) & cross-quarter baseline dedup registry.
+  const [includeQuarterTag,setIncludeQuarterTag]=useState(false);
+  const [quarterTagOverride,setQuarterTagOverride]=useState('');
+  const [skipExportedBaselines,setSkipExportedBaselines]=useState(false);
+  const [rxTargetFactIds,setRxTargetFactIds]=useState([]);
+  const [ledgerTick,setLedgerTick]=useState(0);
   const [ankiSyncState,setAnkiSyncState]=useState({busy:false,msg:'',err:''});
   const [abortCtl,setAbortCtl]=useState(null);
+  useEffect(()=>typeof genLedgerSubscribe==='function'?genLedgerSubscribe(()=>setLedgerTick(n=>n+1)):undefined,[]);
 
   const {model,level:toolLevel}=cfg.forTool('anki');
   const getTier=useCallback(ankiTier,[]);
@@ -308,6 +315,15 @@ function AnkiGenerator(){
   const kbHasBridge=useMemo(()=>Boolean(K.knowledgeBase.metadata?.plateBridge)||kbView.conditions.some(c=>(c.facts||[]).some(f=>f&&f.clinicalLayer==='bridge')),[K.knowledgeBase,kbView]);
   const defaultSuiteSourceTag=useMemo(()=>typeof ankiDefaultSuiteSourceTag==='function'?ankiDefaultSuiteSourceTag(batch?.sourceKB||K.knowledgeBase):'',[batch?.sourceKB,K.knowledgeBase]);
   const effSuiteSourceTag=typeof ankiSanitizeSourceTag==='function'?ankiSanitizeSourceTag(suiteSourceTagOverride||defaultSuiteSourceTag):'';
+  const defaultQuarterTag=useMemo(()=>{const src=batch?.sourceKB||K.knowledgeBase;return typeof kbNormalizeQuarter==='function'?kbNormalizeQuarter(src&&src.metadata&&src.metadata.quarter):'';},[batch?.sourceKB,K.knowledgeBase]);
+  const effQuarterTag=typeof ankiSanitizeQuarterTag==='function'?ankiSanitizeQuarterTag(quarterTagOverride||defaultQuarterTag):'';
+  const activeKbKeyForAnki=useMemo(()=>typeof genLedgerKbKey==='function'?genLedgerKbKey(batch?.sourceKB||K.knowledgeBase):'',[batch?.sourceKB,K.knowledgeBase]);
+  const baselineRegCheck=useMemo(()=>typeof ankiCheckBaselineRegistry==='function'?ankiCheckBaselineRegistry(cards,batch,current,{kbKey:activeKbKeyForAnki}):{duplicateCount:0,duplicateCardIds:new Set(),matchesByCardId:new Map(),registrySize:0},[cards,batch,current,activeKbKeyForAnki,ledgerTick]);
+  const exportableCards=useMemo(()=>{
+    if(!skipExportedBaselines||!baselineRegCheck.duplicateCount)return cards;
+    return cards.filter(c=>!baselineRegCheck.duplicateCardIds.has(c.id||(typeof ankiNoteContentHash==='function'?ankiNoteContentHash(c,batch,current):'')));
+  },[cards,skipExportedBaselines,baselineRegCheck,batch,current]);
+  const exportableKept=useMemo(()=>ankiSelection(exportableCards,current,tierFilter).kept,[exportableCards,current,tierFilter]);
   const notePageInfo=useMemo(()=>ankiPageRows(displayedCards,notePage),[displayedCards,notePage]);
   const pagedCards=notePageInfo.rows;
   const styleCount=useMemo(()=>filteredCards.filter(c=>styleWarnings(c).length>0).length,[filteredCards,styleWarnings]);
@@ -376,7 +392,12 @@ function AnkiGenerator(){
     return`\n\n═══ STUDENT-PROVIDED FOCUS CONTEXT ═══\n${parts.join('\n\n')}\n\nINSTRUCTIONS FOR FOCUS CONTEXT:\n- If Outcomes are listed, ensure EVERY outcome is covered by at least one card.\n- If Points are listed, ensure EVERY point has dedicated cards. Strip all [P#] or [NONE] tags from card text.\n- Use these to guide Tier assignment: content matching outcomes/points should be Tier 1.\n- If the source material is non-nursing (e.g., anatomy, physiology, chemistry, biology), adapt tag hierarchy to match the subject. Use Topic:: instead of Condition:: and subject-appropriate domain tags instead of Nursing::PLATE:: (e.g., AandP::Musculoskeletal::Structure, Bio::CellBiology::Mitosis). Still use the Tier system and the same card quality standards. When the source is the structured P-LATE Knowledge Base, its supplied P-LATE/Tier tags take precedence — do not re-map them.\n═══════════════════════════════════════\n`;
   }
 
-  const run=useCallback(async()=>{return ankiRunWithEnv({cfg,log,K,ankiConditionFilter,ankiScopeMode,cancelSourceAudit,setBusy,setProg,setLogs,setInterruptedRun,activeRun,setAbortCtl,model,toolLevel,outcomes,points,focusContext,currentKB,buildFocusBlock,setLiveKB,setSourceAudit,setInspectNote,setShowUncovered,setNotePage,setEditBlocked,setBatch,setCards,setLedger});},[cfg,model,toolLevel,log,K.knowledgeBase,focusContext,outcomes,points,ankiConditionFilter,ankiScopeMode]);
+  const run=useCallback(async()=>{return ankiRunWithEnv({cfg,log,K,ankiConditionFilter,ankiScopeMode,rxTargetFactIds,cancelSourceAudit,setBusy,setProg,setLogs,setInterruptedRun,activeRun,setAbortCtl,model,toolLevel,outcomes,points,focusContext,currentKB,buildFocusBlock,setLiveKB,setSourceAudit,setInspectNote,setShowUncovered,setNotePage,setEditBlocked,setBatch,setCards,setLedger});},[cfg,model,toolLevel,log,K.knowledgeBase,focusContext,outcomes,points,ankiConditionFilter,ankiScopeMode,rxTargetFactIds]);
+  const recordExportedBaselines=useCallback(()=>{
+    if(typeof ankiRecordBaselineRegistry==='function'){
+      ankiRecordBaselineRegistry(exportableKept,batch,current,{quarter:quarterTagOverride||defaultQuarterTag,kbKey:activeKbKeyForAnki});
+    }
+  },[exportableKept,batch,current,quarterTagOverride,defaultQuarterTag,activeKbKeyForAnki]);
   const toggle=useCallback(id=>setCards(p=>p.map(c=>c.id===id?{...c,keep:!c.keep}:c)),[]);
   const del=useCallback(id=>setCards(p=>p.filter(c=>c.id!==id)),[]);
   // v15.8: recompute BOTH lint tiers on edit. They were evaluated once at generation, so a
@@ -403,18 +424,22 @@ function AnkiGenerator(){
   })),[]);
 
   const exportTxt=useCallback(()=>{
-    // v15.17/v21.3/v22.2: validate current fields and batch identity again at the export boundary; compose optional 4-Pillar Trap Audit and Master Deck alignment tags at export.
-    const exportTags=(includeSuiteSourceTag&&effSuiteSourceTag)||alwaysStampRnCore?{sourceTag:includeSuiteSourceTag?effSuiteSourceTag:'',alwaysRnCore:alwaysStampRnCore}:null;
+    // v15.17/v21.3/v22.2/v25.1: validate current fields and batch identity again at the export boundary; compose optional 4-Pillar Trap Audit, Master Deck, Quarter tag, and baseline dedup skip set at export.
+    const skipCardIds=skipExportedBaselines&&baselineRegCheck.duplicateCount>0?baselineRegCheck.duplicateCardIds:null;
+    const exportTags=(includeSuiteSourceTag&&effSuiteSourceTag)||alwaysStampRnCore||(includeQuarterTag&&effQuarterTag)||skipCardIds?{sourceTag:includeSuiteSourceTag?effSuiteSourceTag:'',alwaysRnCore:alwaysStampRnCore,quarterTag:includeQuarterTag?effQuarterTag:'',skipCardIds}:null;
     const text=ankiExportText(cards,batch,current,tierFilter,ankiHeader,includeSources,includeTrapAudit?trapAuditMode:false,exportTags);if(!text)return;
+    recordExportedBaselines();
     downloadBlob(new Blob([text],{type:'text/plain'}),'latte_anki_import'+(tierFilter!=='all'?'_tier'+tierFilter:'')+'.txt');
-  },[cards,batch,current,tierFilter,ankiHeader,includeSources,includeTrapAudit,trapAuditMode,includeSuiteSourceTag,effSuiteSourceTag,alwaysStampRnCore]);
+  },[cards,batch,current,tierFilter,ankiHeader,includeSources,includeTrapAudit,trapAuditMode,includeSuiteSourceTag,effSuiteSourceTag,alwaysStampRnCore,includeQuarterTag,effQuarterTag,skipExportedBaselines,baselineRegCheck,recordExportedBaselines]);
 
   const exportJson=useCallback(()=>{
-    // v24.0: download structured raw Anki notes JSON (preserving factIds, tags, sourcePointers & trapAudit) alongside NCLEX Pro .json.
-    const exportTags=(includeSuiteSourceTag&&effSuiteSourceTag)||alwaysStampRnCore?{sourceTag:includeSuiteSourceTag?effSuiteSourceTag:'',alwaysRnCore:alwaysStampRnCore}:null;
+    // v24.0 + v25.1: download structured raw Anki notes JSON and record exported baseline hashes cleanly.
+    const skipCardIds=skipExportedBaselines&&baselineRegCheck.duplicateCount>0?baselineRegCheck.duplicateCardIds:null;
+    const exportTags=(includeSuiteSourceTag&&effSuiteSourceTag)||alwaysStampRnCore||(includeQuarterTag&&effQuarterTag)||skipCardIds?{sourceTag:includeSuiteSourceTag?effSuiteSourceTag:'',alwaysRnCore:alwaysStampRnCore,quarterTag:includeQuarterTag?effQuarterTag:'',skipCardIds}:null;
     const json=ankiExportJson(cards,batch,current,tierFilter,includeSources,includeTrapAudit,exportTags);if(!json)return;
+    recordExportedBaselines();
     downloadBlob(new Blob([json],{type:'application/json'}),'latte_anki_notes'+(tierFilter!=='all'?'_tier'+tierFilter:'')+'.json');
-  },[cards,batch,current,tierFilter,includeSources,includeTrapAudit,includeSuiteSourceTag,effSuiteSourceTag,alwaysStampRnCore]);
+  },[cards,batch,current,tierFilter,includeSources,includeTrapAudit,includeSuiteSourceTag,effSuiteSourceTag,alwaysStampRnCore,includeQuarterTag,effQuarterTag,skipExportedBaselines,baselineRegCheck,recordExportedBaselines]);
 
   const keptCount=selected.kept.length;
   const trapAuditCount=useMemo(()=>selected.kept.filter(c=>ankiCardTrapAudit(c,batch,current)).length,[selected.kept,batch,current]);
@@ -423,11 +448,12 @@ function AnkiGenerator(){
   // v24.0: memoize live scope exclusion counts instead of running ankiFilterFactView + kbUsableFactCount inline on every render.
   const ankiScopeStats=useMemo(()=>{
     const totC=(kbView.conditions||[]).length,totF=kbUsableFactCount(kbView);
-    const hasFlt=Boolean(ankiConditionFilter.trim()||ankiScopeMode!=='all');
-    const subV=hasFlt&&totC?ankiFilterFactView(kbView,ankiConditionFilter,ankiScopeMode):null;
+    const hasRx=Array.isArray(rxTargetFactIds)&&rxTargetFactIds.length>0;
+    const hasFlt=Boolean(ankiConditionFilter.trim()||ankiScopeMode!=='all'||hasRx);
+    const subV=hasFlt&&totC?ankiFilterFactView(kbView,ankiConditionFilter,ankiScopeMode,hasRx?rxTargetFactIds:null):null;
     const keptC=subV?(subV.conditions||[]).length:totC,keptF=subV?kbUsableFactCount(subV):totF;
     return{totC,totF,hasFlt,keptC,keptF,dropC:Math.max(0,totC-keptC),isPartial:!['all','rn-only'].includes(ankiScopeMode)};
-  },[kbView,ankiConditionFilter,ankiScopeMode]);
+  },[kbView,ankiConditionFilter,ankiScopeMode,rxTargetFactIds]);
 
   // v17.0: configuration, generation status, coverage, review filters, the editable notes and
   // export all shared one column, and the export control sat halfway down it. Source and focus
@@ -462,6 +488,7 @@ function AnkiGenerator(){
             <strong>{dropC>0?`\u26a0 Partial scope excludes ${dropC} of ${totC} entries`:'\u2139 Partial scope active'}:</strong> includes {keptC}/{totC} entries ({keptF}/{totF} facts).{isPartial?' Choose "Full Coverage" above to retain all exam topics.':''}
           </div>}
         </div>;})()}
+        {typeof NclexProWeakTagBridge==='function'&&<NclexProWeakTagBridge idPrefix="anki" mode="anki" kb={K.knowledgeBase} passphrase={cfg.nclexProPass} vaultUrl={cfg.nclexProUrl} unlockedCount={rxTargetFactIds.length} setters={{setConditionFilter:setAnkiConditionFilter,setOutcomes,setFocusContext,setIncludeTrapAudit,setRxTargetFactIds}}/>}
         </>:<><div style={{fontSize:13,fontWeight:700,color:'var(--accent-warm)'}}>No Knowledge Base loaded</div><div style={{fontSize:12,color:'var(--text-dim)',marginTop:4}}>Open Knowledge and build it from your source files first.</div></>}
       </Step>
       <Disclose summary="Focus context" note={(outcomes||points||focusContext)?'set':'not set'}>
@@ -499,11 +526,18 @@ function AnkiGenerator(){
             <div className="segmented-control" role="group" aria-label="Anki review view">
               {['table','list','preview'].map(v=><button key={v} aria-pressed={view===v} onClick={()=>setView(v)} >{v==='table'?'Table':v==='list'?'List':'Preview'}</button>)}
             </div>
-        <button className="btn-primary" onClick={exportTxt} disabled={!keptCount}>⬇ Export .txt</button>
-        <button className="btn-secondary" onClick={exportJson} disabled={!keptCount}>⬇ .json</button>
-        {typeof AnkiNclexProSyncButtons==='function'&&<AnkiNclexProSyncButtons kept={selected.kept} keptCount={keptCount} batch={batch} kb={K.knowledgeBase} includeTrapAudit={includeTrapAudit} current={current} passphrase={cfg.nclexProPass} vaultUrl={cfg.nclexProUrl} scopeLabel={[ankiConditionFilter.trim(),!['all','rn-only'].includes(ankiScopeMode)?ankiScopeMode:''].filter(Boolean).join(' · ')} syncState={ankiSyncState} setSyncState={setAnkiSyncState}/>}
+        <button className="btn-primary" onClick={exportTxt} disabled={!exportableKept.length}>⬇ Export .txt</button>
+        <button className="btn-secondary" onClick={exportJson} disabled={!exportableKept.length}>⬇ .json</button>
+        {typeof AnkiNclexProSyncButtons==='function'&&<AnkiNclexProSyncButtons kept={exportableKept} keptCount={exportableKept.length} batch={batch} kb={K.knowledgeBase} includeTrapAudit={includeTrapAudit} current={current} passphrase={cfg.nclexProPass} vaultUrl={cfg.nclexProUrl} scopeLabel={[ankiConditionFilter.trim(),!['all','rn-only'].includes(ankiScopeMode)?ankiScopeMode:''].filter(Boolean).join(' · ')} syncState={ankiSyncState} setSyncState={setAnkiSyncState} onExported={recordExportedBaselines}/>}
       </ResultsHead>
       {typeof NclexProSyncBanner==='function'&&<NclexProSyncBanner state={ankiSyncState}/>}
+      {baselineRegCheck.duplicateCount>0&&<div role="status" style={{marginBottom:8,padding:'7px 10px',borderRadius:6,border:'1px solid var(--warning-border)',background:'var(--warning-bg)',fontSize:11.5,display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,flexWrap:'wrap'}}>
+        <span style={{color:'var(--accent-warm)',fontWeight:600}}>♻ Cross-quarter Anki Registry: {baselineRegCheck.duplicateCount} baseline card(s) already exported in a prior quarter.</span>
+        <label style={{display:'inline-flex',alignItems:'center',gap:5,color:'var(--text)',cursor:'pointer',fontWeight:600}}>
+          <input id="anki-skip-baseline-dups" type="checkbox" checked={skipExportedBaselines} onChange={e=>setSkipExportedBaselines(e.target.checked)} style={{accentColor:'var(--accent)'}}/>
+          Skip already-exported baseline cards ({exportableKept.length} kept to export)
+        </label>
+      </div>}
       <div className="meta-row">
             <label title="Prepend #separator:Pipe / #notetype:Cloze / #tags column:3 and HTML-escape < > & so the file imports in one click. Leave off if your importer maps fields manually.">
               <input type="checkbox" checked={ankiHeader} onChange={e=>setAnkiHeader(e.target.checked)} style={{accentColor:'var(--accent)'}}/>Anki header
@@ -524,6 +558,10 @@ function AnkiGenerator(){
             <label title="Appends Layer::RNCore at export even on plain RN KBs (bridge-only notes keep Layer::NPBridge).">
               <input id="anki-always-rncore" type="checkbox" checked={alwaysStampRnCore} onChange={e=>setAlwaysStampRnCore(e.target.checked)} style={{accentColor:'var(--accent)'}}/>Always stamp Layer::RNCore
             </label>
+            <label title="Appends Quarter::<YYYYQN>::Concept::<Slug>::Ex::<Slug> at export without mutating editable Tags cells (unchecked preserves legacy byte-identical exports).">
+              <input id="anki-include-quarter-tag" type="checkbox" checked={includeQuarterTag} onChange={e=>setIncludeQuarterTag(e.target.checked)} style={{accentColor:'var(--accent)'}}/>Quarter::{effQuarterTag||'YYYYQN'}
+            </label>
+            {includeQuarterTag&&<input id="anki-quarter-tag-input" aria-label="Anki export quarter tag" type="text" value={quarterTagOverride} onChange={e=>setQuarterTagOverride(e.target.value)} placeholder={defaultQuarterTag||'2027-Q1'} style={{width:96,padding:'2px 6px',fontSize:11,fontFamily:'var(--font-mono)'}}/>}
             <span>Export options apply to .txt (and Preview Trap Audit); editable Extra/Tags stay unchanged.</span>
       </div>
       {batch?.outcome&&<p role="status" style={{color:batch.outcome.level==='ok'?'var(--accent-green)':'var(--accent-warm)'}}>{batch.outcome.label}{batch.truncated?' · response truncated':''}{batch.chunkIssues?.length?' · '+batch.chunkIssues.length+' chunk(s) failed or returned no note records':''}. Original responses remain in batch diagnostics.</p>}
@@ -600,13 +638,13 @@ function AnkiGenerator(){
           <button className="btn-secondary" disabled={notePageInfo.page+1>=notePageInfo.pages} onClick={()=>setNotePage(notePageInfo.page+1)}>Next notes</button>
         </nav>}
         {view==='table'&&<div className="anki-tbl-wrap"><table aria-label="Editable Anki notes"><thead><tr><th scope="col" style={{width:36}}>Keep</th><th scope="col" style={{width:38}}>Tier</th><th scope="col">Text</th><th scope="col" style={{width:'16%'}}>Extra</th><th scope="col" style={{width:'16%'}}>Tags</th><th scope="col" style={{width:36}}>Remove</th></tr></thead><tbody>
-          {pagedCards.map(c=><tr key={c.id} className={c.keep?'':'dim'} style={c.lint&&c.lint.length?{boxShadow:'inset 3px 0 0 var(--accent-red)'}:undefined} title={c.lint&&c.lint.length?('Lint: '+c.lint.map(x=>LINT_LABEL[x]||x).join(', ')):undefined}><td><input aria-label={'Keep note '+c.id} type="checkbox" checked={c.keep} onChange={()=>toggle(c.id)} style={{accentColor:'var(--accent)'}}/></td><td><TierBadge tier={getTier(c.tags)}/>{c.lint&&c.lint.length>0&&<span style={{color:'var(--accent-red)',fontSize:12,fontWeight:700,marginLeft:3}}>!</span>}</td><td><textarea id={'anki-text-'+c.id} aria-label={'Text for note '+c.id} className="cell-ta" value={c.text} rows={2} onChange={e=>updateField(c.id,'text',e.target.value)}/><AnkiStyleBadges issues={styleWarnings(c)}/><AnkiNoteDiagnostics card={c} audit={numericAudits.get(c.id)} current={current}/><AnkiCollisionReferences groups={collisionsByNote.get(c.id)}/><AnkiReviewSource conditionCheck={conditionTagIssues.get(c.id)} card={c} batch={batch} current={current} onSourcesChange={busy?null:updateSourceLinks}/></td><td><textarea aria-label={'Extra for note '+c.id} className="cell-ta" value={c.extra} rows={2} onChange={e=>updateField(c.id,'extra',e.target.value)}/></td><td><textarea aria-label={'Tags for note '+c.id} className="cell-ta tags-ta" value={c.tags} rows={2} onChange={e=>updateField(c.id,'tags',e.target.value)}/></td><td><button className="f-rm" aria-label={'Delete note '+c.id} onClick={()=>del(c.id)}>×</button></td></tr>)}
+          {pagedCards.map(c=><tr key={c.id} className={c.keep?'':'dim'} style={c.lint&&c.lint.length?{boxShadow:'inset 3px 0 0 var(--accent-red)'}:undefined} title={c.lint&&c.lint.length?('Lint: '+c.lint.map(x=>LINT_LABEL[x]||x).join(', ')):undefined}><td><input aria-label={'Keep note '+c.id} type="checkbox" checked={c.keep} onChange={()=>toggle(c.id)} style={{accentColor:'var(--accent)'}}/></td><td><TierBadge tier={getTier(c.tags)}/>{c.lint&&c.lint.length>0&&<span style={{color:'var(--accent-red)',fontSize:12,fontWeight:700,marginLeft:3}}>!</span>}</td><td><textarea id={'anki-text-'+c.id} aria-label={'Text for note '+c.id} className="cell-ta" value={c.text} rows={2} onChange={e=>updateField(c.id,'text',e.target.value)}/>{baselineRegCheck.matchesByCardId.has(c.id)&&<span style={{display:'inline-block',marginTop:3,fontSize:10.5,padding:'1px 6px',borderRadius:4,background:'var(--warning-bg)',border:'1px solid var(--warning-border)',color:'var(--accent-warm)',fontWeight:600}}>Already in {baselineRegCheck.matchesByCardId.get(c.id).quarter||'prior KB'}</span>}<AnkiStyleBadges issues={styleWarnings(c)}/><AnkiNoteDiagnostics card={c} audit={numericAudits.get(c.id)} current={current}/><AnkiCollisionReferences groups={collisionsByNote.get(c.id)}/><AnkiReviewSource conditionCheck={conditionTagIssues.get(c.id)} card={c} batch={batch} current={current} onSourcesChange={busy?null:updateSourceLinks}/></td><td><textarea aria-label={'Extra for note '+c.id} className="cell-ta" value={c.extra} rows={2} onChange={e=>updateField(c.id,'extra',e.target.value)}/></td><td><textarea aria-label={'Tags for note '+c.id} className="cell-ta tags-ta" value={c.tags} rows={2} onChange={e=>updateField(c.id,'tags',e.target.value)}/></td><td><button className="f-rm" aria-label={'Delete note '+c.id} onClick={()=>del(c.id)}>×</button></td></tr>)}
         </tbody></table></div>}
 
         {view==='list'&&pagedCards.map(c=><div key={c.id} style={{display:'flex',gap:8,padding:'10px 12px',background:c.keep?'var(--bg-input)':'var(--bg-card-alt)',border:'1px solid var(--border)',borderRadius:6,marginBottom:4,fontSize:12}}>
           <input aria-label={'Keep note '+c.id} type="checkbox" checked={c.keep} onChange={()=>toggle(c.id)} style={{accentColor:'var(--accent)',marginTop:2}}/>
           <TierBadge tier={getTier(c.tags)}/>
-          <div style={{flex:1,minWidth:0}}><div style={{fontFamily:'var(--font-mono)',fontSize:12,lineHeight:1.5,wordBreak:'break-word'}}>{c.text}</div><AnkiStyleBadges issues={styleWarnings(c)}/><AnkiNoteDiagnostics card={c} audit={numericAudits.get(c.id)} current={current}/><AnkiCollisionReferences groups={collisionsByNote.get(c.id)}/><AnkiReviewSource conditionCheck={conditionTagIssues.get(c.id)} card={c} batch={batch} current={current} onSourcesChange={busy?null:updateSourceLinks}/>{c.extra&&<div style={{fontSize:12,color:'var(--text-dim)',marginTop:2}}>Extra: {c.extra}</div>}{c.tags&&<div style={{display:'flex',flexWrap:'wrap',gap:3,marginTop:4}}>{c.tags.split(/\s+/).map((t,j)=><span key={j} style={{fontSize:12,padding:'1px 6px',borderRadius:8,background:'var(--bg-card-alt)',color:'var(--text-dim)',border:'1px solid var(--border)'}}>{t}</span>)}</div>}{c.lint&&c.lint.length>0&&<div style={{display:'flex',flexWrap:'wrap',gap:3,marginTop:4}}>{c.lint.map((x,j)=><span key={j} style={{fontSize:12,padding:'1px 6px',borderRadius:8,background:'var(--error-bg)',color:'var(--accent-red)',border:'1px solid var(--error-border)'}}>{LINT_LABEL[x]||x}</span>)}</div>}{c.abbrev&&c.abbrev.length>0&&<div style={{display:'flex',flexWrap:'wrap',gap:3,marginTop:4}}>{c.abbrev.map((x,j)=><span key={j} title={x} style={{fontSize:12,padding:'1px 6px',borderRadius:8,background:'var(--warning-bg)',color:'var(--accent-warm)',border:'1px solid var(--warning-border)'}}>unsafe abbreviation</span>)}</div>}</div>
+          <div style={{flex:1,minWidth:0}}><div style={{fontFamily:'var(--font-mono)',fontSize:12,lineHeight:1.5,wordBreak:'break-word'}}>{c.text}</div>{baselineRegCheck.matchesByCardId.has(c.id)&&<span style={{display:'inline-block',marginTop:3,fontSize:10.5,padding:'1px 6px',borderRadius:4,background:'var(--warning-bg)',border:'1px solid var(--warning-border)',color:'var(--accent-warm)',fontWeight:600}}>Already in {baselineRegCheck.matchesByCardId.get(c.id).quarter||'prior KB'}</span>}<AnkiStyleBadges issues={styleWarnings(c)}/><AnkiNoteDiagnostics card={c} audit={numericAudits.get(c.id)} current={current}/><AnkiCollisionReferences groups={collisionsByNote.get(c.id)}/><AnkiReviewSource conditionCheck={conditionTagIssues.get(c.id)} card={c} batch={batch} current={current} onSourcesChange={busy?null:updateSourceLinks}/>{c.extra&&<div style={{fontSize:12,color:'var(--text-dim)',marginTop:2}}>Extra: {c.extra}</div>}{c.tags&&<div style={{display:'flex',flexWrap:'wrap',gap:3,marginTop:4}}>{c.tags.split(/\s+/).map((t,j)=><span key={j} style={{fontSize:12,padding:'1px 6px',borderRadius:8,background:'var(--bg-card-alt)',color:'var(--text-dim)',border:'1px solid var(--border)'}}>{t}</span>)}</div>}{c.lint&&c.lint.length>0&&<div style={{display:'flex',flexWrap:'wrap',gap:3,marginTop:4}}>{c.lint.map((x,j)=><span key={j} style={{fontSize:12,padding:'1px 6px',borderRadius:8,background:'var(--error-bg)',color:'var(--accent-red)',border:'1px solid var(--error-border)'}}>{LINT_LABEL[x]||x}</span>)}</div>}{c.abbrev&&c.abbrev.length>0&&<div style={{display:'flex',flexWrap:'wrap',gap:3,marginTop:4}}>{c.abbrev.map((x,j)=><span key={j} title={x} style={{fontSize:12,padding:'1px 6px',borderRadius:8,background:'var(--warning-bg)',color:'var(--accent-warm)',border:'1px solid var(--warning-border)'}}>unsafe abbreviation</span>)}</div>}</div>
           <button className="f-rm" aria-label={'Delete note '+c.id} onClick={()=>del(c.id)}>×</button>
         </div>)}
     </>}

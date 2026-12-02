@@ -179,14 +179,15 @@ module.exports = async function runPhase5RemediationTests(S, t) {
       { retries: 0, onMeta: m => { exhaustMeta = m; } }
     );
 
-    t('v21.10 Phase 5 (M6 — geminiRequest CONTINUATION auto-resume & truncation): resumes via continuationToken without cumulative maxOutputTokens, merges usage, and handles tokenless/exhausted CONTINUATION',
+    t('v21.10 Phase 5 (M6 — geminiRequest CONTINUATION auto-resume & truncation): resumes via continuationToken preserving maxOutputTokens, sums foreground prompt/candidate/thought usage while tracking initialPromptTokenCount, and handles tokenless/exhausted CONTINUATION',
       resumed === '{"part":1,"part2":2}' &&
       hopBodies.length === 2 &&
       hopBodies[0].generationConfig.maxOutputTokens === 1024 &&
       hopBodies[1].continuationToken === 'tok-hop-2' &&
-      !('maxOutputTokens' in hopBodies[1].generationConfig) &&
+      hopBodies[1].generationConfig.maxOutputTokens === 1024 &&
       resumeMeta && resumeMeta.continuationHops === 1 && resumeMeta.truncated === false &&
-      resumeMeta.usage && resumeMeta.usage.candidatesTokenCount === 90 && resumeMeta.usage.thoughtsTokenCount === 15 &&
+      resumeMeta.usage && resumeMeta.usage.promptTokenCount === 200 && resumeMeta.usage.initialPromptTokenCount === 100 &&
+      resumeMeta.usage.candidatesTokenCount === 90 && resumeMeta.usage.thoughtsTokenCount === 15 &&
       jsonTruncErr && jsonTruncErr.truncated === true && jsonTruncErr.partialText === '{"partial":' &&
       exhaustCalls === 4 && exhaustOut === 'seg1;seg2;seg3;seg4;' &&
       exhaustMeta && exhaustMeta.truncated === true && exhaustMeta.continuationHops === 3);

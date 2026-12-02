@@ -1795,7 +1795,7 @@ function caseAllFactIds(caseStudy){
 function caseResolveUsedFactCategories(cs,factIndex){
   if(!cs||!factIndex||typeof factIndex.get!=='function')return{totalFacts:0,categories:[],citedConditionNames:[],displayCondition:String((cs&&cs.condition)||'—')};
   const ids=caseAllFactIds(cs);
-  const canonBucket=b=>b==='BriefPatho'?'Patho':(b==='Assess'||b==='Tests')?'Analyze':b==='Treatments'?'Treat':(b||'Other');
+  const canonBucket=b=>typeof nclexProCanonBucket==='function'?nclexProCanonBucket(b,{fallback:'Other',preserveUnknown:true}):(b==='BriefPatho'?'Patho':(b==='Assess'||b==='Tests')?'Analyze':b==='Treatments'?'Treat':(b||'Other'));
   const bucketOrder=['Patho','Look','Analyze','Treat','Educate','Other'];
   const byCat=new Map(),condNames=[],entityNames=[];
   let totalFacts=0;
@@ -2276,40 +2276,93 @@ function itemSplitAuditPrompt(fullPrompt){
 // standard, and it sits in the AI's second-weakest measured domain (ICC 0.575). A wrong
 // auto-repair here silently replaces a correct answer with an incorrect one, so an
 // answer-accuracy FAIL is surfaced for human review and never repaired automatically.
+const ITEM_AUDIT_JSON_SCHEMA=Object.freeze({
+  type:'object',
+  properties:{
+    verdict:{type:'string',enum:['PASS','FAIL','REVIEW']},
+    criterion:{type:'string'},
+    detail:{type:'string'},
+    warns:{
+      type:'array',
+      items:{
+        type:'object',
+        properties:{
+          criterion:{type:'string'},
+          detail:{type:'string'},
+        },
+        required:['criterion','detail'],
+      },
+    },
+  },
+  required:['verdict'],
+});
 function itemAuditIsAnswerAccuracy(criterion){
   // v21.10 (Phase 6 L3): also recognize Criterion 3 and bare "Accuracy" so answer-accuracy failures never auto-repair.
   return /answer\s*accuracy|correct\s*answer\s*[:\-]?\s*accuracy|\bcriterion\s*3\b|^\s*accuracy\s*$/i.test(String(criterion||''));
 }
 function itemParseAuditVerdict(text){
   const raw=String(text||'');
-  // v21.10 (Phase 6 L3) + v24.0: strip leading Markdown list/blockquote markers, full-line wrappers, AND partial inline wrappers around the leading verdict keyword (e.g. "**FAIL** — Answer Accuracy").
-  const cleanLine=l=>l.trim().replace(/^(?:[-*+>•]\s+)+/,'').replace(/^(?:\*{1,3}|__|`)([\s\S]*?)(?:\*{1,3}|__|`)$/,'$1').replace(/^(?:\*{1,3}|__|`)+(PASS|FAIL|REVIEW|WARN)(?:\*{1,3}|__|`)+(?=\s|[—–\-:]|$)/i,'$1').replace(/^\*\*|\*\*$/g,'').trim();
-  const lines=raw.split(/\r?\n/).map(cleanLine).filter(Boolean);
   const warns=[];
   let status='REVIEW',criterion='',detail='',verdictSeen=false; // v15.14: see below
-  for(const line of lines){
-    let m;
-    if((m=line.match(/^WARN\s+([^:—–]+?)\s*(?:[:—–]|(?<=\s)-(?=\s))\s*(.*)$/i))){warns.push({criterion:m[1].trim(),detail:m[2].trim()});continue;}
-    if(verdictSeen)continue; // v15.14: an explicit flag. The old test could not tell a
-    // leading REVIEW apart from the 'nothing seen yet' default, because they are the same state.
-    if(/^PASS\b/i.test(line)){status='PASS';verdictSeen=true;continue;}
-    if((m=line.match(/^FAIL\s*[—–\-:]\s*(.+)$/i))){status='FAIL';criterion=m[1].trim();verdictSeen=true;continue;}
-    if(/^FAIL\s*$/i.test(line)){status='FAIL';criterion='Unspecified criterion';verdictSeen=true;continue;}
-    if((m=line.match(/^REVIEW\s*[—–\-:]\s*(.+)$/i))){status='REVIEW';detail=m[1].trim();verdictSeen=true;continue;}
-    if(/^REVIEW\s*$/i.test(line)){status='REVIEW';detail='Flagged for review';verdictSeen=true;continue;}
+  // v25.1: accept structured JSON audit verdicts (responseMimeType: application/json) while keeping full plain-text fallback.
+  const trimmed=raw.trim();
+  if(trimmed.startsWith('{')||trimmed.startsWith('```')){
+    let parsedObj=null;
+    try{
+      const unfenced=trimmed.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim();
+      if(unfenced.startsWith('{'))parsedObj=JSON.parse(unfenced);
+    }catch{
+      if(typeof extractJSON==='function'){try{parsedObj=extractJSON(trimmed);}catch{}}
+    }
+    if(parsedObj&&typeof parsedObj==='object'&&!Array.isArray(parsedObj)){
+      const rawV=String(parsedObj.verdict||parsedObj.status||'').trim().toUpperCase();
+      if(rawV==='PASS'||rawV==='FAIL'||rawV==='REVIEW'){
+        status=rawV;
+        verdictSeen=true;
+        if(status==='FAIL'){
+          criterion=String(parsedObj.criterion||parsedObj.detail||'').trim()||'Unspecified criterion';
+          detail=String(parsedObj.detail||'').trim();
+        }
+        else if(status==='REVIEW')detail=String(parsedObj.detail||parsedObj.criterion||'').trim()||'Flagged for review';
+        else detail=String(parsedObj.detail||'').trim();
+        if(Array.isArray(parsedObj.warns)){
+          for(const w of parsedObj.warns){
+            if(!w||typeof w!=='object')continue;
+            const wc=String(w.criterion||'').trim(),wd=String(w.detail||'').trim();
+            if(wc||wd)warns.push({criterion:wc||'General',detail:wd});
+          }
+        }
+      }
+    }
   }
-  if(!verdictSeen)detail='Unparseable auditor response';
+  if(!verdictSeen){
+    // v21.10 (Phase 6 L3) + v24.0: strip leading Markdown list/blockquote markers, full-line wrappers, AND partial inline wrappers around the leading verdict keyword (e.g. "**FAIL** — Answer Accuracy").
+    const cleanLine=l=>l.trim().replace(/^(?:[-*+>•]\s+)+/,'').replace(/^(?:\*{1,3}|__|`)([\s\S]*?)(?:\*{1,3}|__|`)$/,'$1').replace(/^(?:\*{1,3}|__|`)+(PASS|FAIL|REVIEW|WARN)(?:\*{1,3}|__|`)+(?=\s|[—–\-:]|$)/i,'$1').replace(/^\*\*|\*\*$/g,'').trim();
+    const lines=raw.split(/\r?\n/).map(cleanLine).filter(Boolean);
+    for(const line of lines){
+      let m;
+      if((m=line.match(/^WARN\s+([^:—–]+?)\s*(?:[:—–]|(?<=\s)-(?=\s))\s*(.*)$/i))){warns.push({criterion:m[1].trim(),detail:m[2].trim()});continue;}
+      if(verdictSeen)continue; // v15.14: an explicit flag. The old test could not tell a
+      // leading REVIEW apart from the 'nothing seen yet' default, because they are the same state.
+      if(/^PASS\b/i.test(line)){status='PASS';verdictSeen=true;continue;}
+      if((m=line.match(/^FAIL\s*[—–\-:]\s*(.+)$/i))){status='FAIL';criterion=m[1].trim();verdictSeen=true;continue;}
+      if(/^FAIL\s*$/i.test(line)){status='FAIL';criterion='Unspecified criterion';verdictSeen=true;continue;}
+      if((m=line.match(/^REVIEW\s*[—–\-:]\s*(.+)$/i))){status='REVIEW';detail=m[1].trim();verdictSeen=true;continue;}
+      if(/^REVIEW\s*$/i.test(line)){status='REVIEW';detail='Flagged for review';verdictSeen=true;continue;}
+    }
+    if(!verdictSeen)detail='Unparseable auditor response';
+  }
   // A FAIL naming criterion 11 is downgraded here, not trusted. The prompt forbids it, but
   // a prompt instruction is not an enforcement mechanism — this is.
   // v21.10 (Phase 1): downgrade only when the FAIL exclusively targets Criterion 11 (Test Plan Alignment) so fatal Criteria 1-10 failures mentioning "alignment"/"misalignment" or compound failures never become PASS.
   const otherNeia=/\b(?:stem(?:\s+clarity)?|clinical\s+relevance|relevance|answer\s+accuracy|correct\s+answer|accuracy|answer\s+integration|integration|distractor\s+length|distractor\s+plausibility|plausibility|distinctiveness|clarity|consistency|cultural|bias|criterion\s*(?:[1-9]|10)\b)/i;
   const testPlanOnly=/^(?:criterion\s*)?(?:11\.?\s*[-—–:]?\s*)?(?:test\s*plan(?:\s+alignment)?|alignment\s+with\b[^,;]*\btest\s*plan|nclex(?:[-\s]*(?:rn|pn))?\s*test\s*plan(?:\s+alignment)?)\b/i;
-  if(status==='FAIL'&&testPlanOnly.test(criterion)&&!otherNeia.test(criterion)){
-    warns.push({criterion:'Test Plan Alignment',detail:criterion});
-    status='PASS';criterion='';
+  if(status==='FAIL'&&testPlanOnly.test(criterion)&&!otherNeia.test(criterion)&&!otherNeia.test(detail)){
+    warns.push({criterion:'Test Plan Alignment',detail:detail||criterion});
+    status='PASS';criterion='';detail='';
   }
   return{status,criterion,detail,warns,
-    autoRepairable:status==='FAIL'&&!itemAuditIsAnswerAccuracy(criterion)};
+    autoRepairable:status==='FAIL'&&!itemAuditIsAnswerAccuracy(criterion)&&!itemAuditIsAnswerAccuracy(detail)};
 }
 // v15.7: quota-aware abort. A free-tier key that has run out will 429 every remaining call,
 // and geminiRequest's backoff makes each failure SLOW. Burning through 20 more doomed audits
@@ -2332,21 +2385,33 @@ const AUDIT_POOL_WIDTH=2,AUDIT_RETRIES=3;
 // measured on this build bursts roughly 28 requests/minute, which exhausted a free-tier 3.1 Pro
 // allowance quickly (the slot is now Argon). Two lanes still overlap the waiting without spiking the rate.
 async function itemRunPool(items,width,worker,signal){
-  // v21.10 (Phase 6 L5): return [] immediately on empty input, preserve falsy completed values in partial results, and wrap primitive/frozen rejections before attaching .partial.
+  // v21.10 (Phase 6 L5) + v25.1: return [] immediately on empty input, preserve falsy completed values in partial results,
+  // abort sibling workers immediately via a pool-scoped AbortController on fatal/abort errors, and wrap primitive/frozen rejections before attaching .partial.
   if(!items||!items.length)return [];
   const out=new Array(items.length),done=new Array(items.length).fill(false);
+  const poolAc=typeof AbortController==='function'?new AbortController():null;
+  const poolSig=poolAc?poolAc.signal:signal;
+  const onOuterAbort=()=>{if(poolAc&&!poolAc.signal.aborted)poolAc.abort();};
+  if(signal){
+    if(signal.aborted)onOuterAbort();
+    else if(typeof signal.addEventListener==='function')signal.addEventListener('abort',onOuterAbort,{once:true});
+  }
   let next=0,fatal=null,hasFatal=false;
   const lane=async()=>{
     for(;;){
       if(hasFatal)return;
-      if(signal&&signal.aborted){if(!hasFatal){hasFatal=true;fatal=Object.assign(new Error('Aborted'),{name:'AbortError'});}return;}
+      if(poolSig&&poolSig.aborted){if(!hasFatal){hasFatal=true;fatal=Object.assign(new Error('Aborted'),{name:'AbortError'});}return;}
       const i=next++;
       if(i>=items.length)return;
-      try{out[i]=await worker(items[i],i);done[i]=true;}
-      catch(err){if(!hasFatal){hasFatal=true;fatal=err;}return;}
+      try{out[i]=await worker(items[i],i,poolSig);done[i]=true;}
+      catch(err){if(!hasFatal){hasFatal=true;fatal=err;if(poolAc&&!poolAc.signal.aborted)poolAc.abort();}return;}
     }
   };
-  await Promise.all(Array.from({length:Math.max(1,Math.min(width,items.length))},lane));
+  try{
+    await Promise.all(Array.from({length:Math.max(1,Math.min(width,items.length))},lane));
+  }finally{
+    if(signal&&typeof signal.removeEventListener==='function')signal.removeEventListener('abort',onOuterAbort);
+  }
   if(hasFatal){
     const partial=out.filter((_,i)=>done[i]);
     if(!fatal||typeof fatal!=='object'||!Object.isExtensible(fatal)){

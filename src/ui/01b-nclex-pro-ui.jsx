@@ -1,19 +1,19 @@
 /* ── BEGIN NCLEX PRO & TOOL UI COMPONENTS ── */
 // v24.0 (NSS-L3): extracted from src/core/09-nclex-pro-sync.js into src/ui/ now that esbuild replaces the 390 KB runtime Babel ceiling.
-function AnkiNclexProSyncButtons({kept,keptCount,batch,kb,includeTrapAudit,current,passphrase,vaultUrl,scopeLabel='',syncState,setSyncState}){
+function AnkiNclexProSyncButtons({kept,keptCount,batch,kb,includeTrapAudit,current,passphrase,vaultUrl,scopeLabel='',syncState,setSyncState,onExported}){
   const h=React.createElement;
   // v22.6: allow customizing the deck name before syncing/exporting to NCLEX Pro and include active scopeLabel in default name so filtered subsets never overwrite full decks.
   const [deckName,setDeckName]=React.useState('');
   const srcKb=(batch&&batch.sourceKB)||kb||null;
-  const km=nclexProKbMeta(srcKb);
+  const km=React.useMemo(()=>nclexProKbMeta(srcKb),[srcKb]);
   const baseDeck=[km.course,km.exam].filter(Boolean).join(' · ')||'P-LATE Study Suite Flashcards';
   const defaultDeck=scopeLabel?`${baseDeck} · ${scopeLabel}`:baseDeck;
   const effDeckName=deckName.trim()||defaultDeck;
   const build=()=>nclexProConvertAnkiDeck(kept,batch,kb,{deckName:effDeckName,scopeLabel,getTrapAudit:includeTrapAudit?c=>ankiCardTrapAudit(c,batch,current):null,getSourceRef:c=>ankiSourcePointers(c,batch,current).join('; ')});
   return h(React.Fragment,null,
     h('input',{id:'anki-nclex-pro-deck-name','aria-label':'NCLEX Pro synced deck name',type:'text',value:deckName,onChange:e=>setDeckName(e.target.value),placeholder:defaultDeck,title:'Deck name in NCLEX Pro dropdown (leave blank for "'+defaultDeck+'")',style:{width:185,padding:'4px 8px',fontSize:12}}),
-    h('button',{type:'button',className:'btn-secondary',disabled:!keptCount||syncState.busy,onClick:()=>nclexProRunFlashcardUiSync(build,passphrase,setSyncState,vaultUrl)},syncState.busy?'⟳ Syncing…':'☁ Sync to NCLEX Pro'),
-    h('button',{type:'button',className:'btn-secondary',disabled:!keptCount,onClick:()=>nclexProDownloadFlashcardsJson(build(),'NCLEX-Pro-Sync-Flashcards.json')},'⬇ NCLEX Pro .json')
+    h('button',{type:'button',className:'btn-secondary',disabled:!keptCount||syncState.busy,onClick:()=>nclexProRunFlashcardUiSync(build,passphrase,setSyncState,vaultUrl,onExported)},syncState.busy?'⟳ Syncing…':'☁ Sync to NCLEX Pro'),
+    h('button',{type:'button',className:'btn-secondary',disabled:!keptCount,onClick:()=>{nclexProDownloadFlashcardsJson(build(),'NCLEX-Pro-Sync-Flashcards.json');if(typeof onExported==='function')try{onExported();}catch{}}},'⬇ NCLEX Pro .json')
   );
 }
 function NclexProSyncBanner({state}){
@@ -131,8 +131,11 @@ function NclexProWeakTagBridge({idPrefix,mode,kb,passphrase,vaultUrl,unlockedCou
     if(!rx)return;
     const res=mode==='cases'
       ?nclexProApplyPrescriptionToCases(rx,{unlockLeeches},setters)
-      :nclexProApplyPrescriptionToNclex(rx,{unlockLeeches},setters);
-    setMsg(`Applied to ${mode==='cases'?'Case Study':'NCLEX'} scope: ${res.appliedConditions?res.appliedConditions+' condition(s)':res.appliedConcepts+' concept(s)'}${rx.weakBuckets.length?' · P-LATE '+rx.weakBuckets.slice(0,3).join('/'):''}${res.unlockedLeeches?' · '+res.unlockedLeeches+' leech fact(s) unlocked for re-angling':''}.`);
+      :(mode==='anki'
+        ?nclexProApplyPrescriptionToAnki(rx,{unlockLeeches},setters)
+        :nclexProApplyPrescriptionToNclex(rx,{unlockLeeches},setters));
+    const targetLbl=mode==='cases'?'Case Study':(mode==='anki'?'Anki':'NCLEX');
+    setMsg(`Applied to ${targetLbl} scope: ${res.appliedConditions?res.appliedConditions+' condition(s)':res.appliedConcepts+' concept(s)'}${rx.weakBuckets.length?' · P-LATE '+rx.weakBuckets.slice(0,3).join('/'):''}${Array.isArray(rx.matchedBridges)&&rx.matchedBridges.length?' · '+rx.matchedBridges.length+' cascade bridge(s)':''}${res.unlockedLeeches?' · '+res.unlockedLeeches+' leech fact(s) targeted':''}.`);
     setErr('');
   };
   const handleClear=()=>{
@@ -142,6 +145,11 @@ function NclexProWeakTagBridge({idPrefix,mode,kb,passphrase,vaultUrl,unlockedCou
       setters.setRxUnlockedCaseIds?.([]);
       setters.setCaseFocusOutcomes?.('');
       setters.setCaseFocusContext?.('');
+    }else if(mode==='anki'){
+      setters.setConditionFilter?.('');
+      setters.setOutcomes?.('');
+      setters.setFocusContext?.('');
+      setters.setRxTargetFactIds?.([]);
     }else setters.setRxUnlockedFactIds?.([]);
   };
 
@@ -172,6 +180,8 @@ function NclexProWeakTagBridge({idPrefix,mode,kb,passphrase,vaultUrl,unlockedCou
           rx.weakBuckets.length?(' · Weak P-LATE: '+rx.weakBuckets.slice(0,3).join('/')):''
         ),
         rx.weakTraps.length>0&&h('div',{style:{fontSize:11,color:'var(--accent-warm)'}},'⚡ Weak Exam Traps: '+rx.weakTraps.slice(0,5).join(' · ')),
+        Array.isArray(rx.weakCjmms)&&rx.weakCjmms.length>0&&h('div',{style:{fontSize:11,color:'var(--accent)'}},'🧠 Weak NCJMM Steps: '+rx.weakCjmms.slice(0,3).map(x=>{if(typeof x==='string')return x;const p=typeof x.accuracyPct==='number'?x.accuracyPct:(typeof x.pct==='number'?x.pct:null);return p!==null?`${x.step} (${p}%)`:x.step;}).join(' · ')),
+        Array.isArray(rx.matchedBridges)&&rx.matchedBridges.length>0&&h('div',{style:{fontSize:11,color:'var(--accent-green)'}},'🔗 Weak Concept Bridges: '+rx.matchedBridges.slice(0,3).map(b=>`${b.sourceConcept} → ${b.targetConcept} (${b.triggerExemplarName})`).join(' · ')),
         rx.matchedLeechFactIds.length>0&&h('label',{style:{display:'flex',alignItems:'center',gap:6,color:'var(--text)',cursor:'pointer',fontSize:11.5}},
           h('input',{id:idPrefix+'-rx-unlock-leeches',type:'checkbox',checked:unlockLeeches,onChange:e=>setUnlockLeeches(e.target.checked),style:{accentColor:'var(--accent)'}}),
           h('span',null,'Unlock ',h('b',null,rx.matchedLeechFactIds.length),' lapsed Leech fact(s) from prior used-fact exclusion for fresh clinical re-angling')

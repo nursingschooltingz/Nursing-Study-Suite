@@ -580,6 +580,17 @@ function runHarness(suiteFile) {
   if (result.status !== 0) throw new Error('latte-tests.js exited with ' + result.status);
 }
 
+function runWorkerTests() {
+  const workerTestScript = path.join(REPO_ROOT, 'cloudflare-app', 'scripts', 'test-suite-worker.mjs');
+  if (!fs.existsSync(workerTestScript)) return;
+  const result = spawnSync(process.execPath, [workerTestScript], {
+    cwd: path.join(REPO_ROOT, 'cloudflare-app'),
+    stdio: 'inherit',
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error('test-suite-worker.mjs exited with ' + result.status);
+}
+
 function verifyDeterministicBuild() {
   const buildScript = path.join(REPO_ROOT, 'scripts', 'build.mjs');
   if (!fs.existsSync(buildScript)) return;
@@ -625,6 +636,7 @@ function main() {
   console.log('PASS  Prompts.md contains live bytes for all ' + documentedCount + ' prompt constants');
 
   runHarness(suiteFile);
+  runWorkerTests();
 
   const appCode = extractAppScript(source);
   console.log('PASS  Pre-compiled #suite-app script extracted cleanly (zero runtime Babel)');

@@ -67,23 +67,32 @@ function nclexProKbTagLookup(kb,text,fallbackConcepts=[],fallbackConditions=[]){
   return{conceptNames:[...cOut],conditionNames:[...kOut]};
 }
 // v22.5 (#8): build a self-contained KB metadata & fact lookup so NCLEX Pro Question, Case Study, and Anki Flashcard
+// Shared P-LATE bucket canonicalizer used across KB meta, Study Graph compiler, Weak-Tag Prescription & Case category rollups.
+function nclexProCanonBucket(bOrFact,opts={}){
+  const isObj=Boolean(bOrFact&&typeof bOrFact==='object');
+  const raw=isObj?bOrFact.latteBucket:bOrFact;
+  if(isObj&&raw==='Assess'&&typeof kbResolveLegacyAssessBucket==='function'){
+    return kbResolveLegacyAssessBucket(bOrFact,Boolean(opts.isMed)).bucket;
+  }
+  const s=String(raw||'').trim();
+  const k=s.replace(/([a-z0-9])([A-Z])/g,'$1 $2').replace(/[_-]+/g,' ').replace(/\s+/g,' ').trim().toLowerCase();
+  if(k==='patho'||k==='briefpatho'||k==='brief patho')return'Patho';
+  if(k==='look')return'Look';
+  if(k==='analyze'||k==='tests'||k==='assess')return'Analyze';
+  if(k==='treat'||k==='treatments')return'Treat';
+  if(k==='educate')return'Educate';
+  if(opts.preserveUnknown&&s)return s;
+  return opts.fallback!==undefined?opts.fallback:'';
+}
 // converters stamp identical kbKey, examKey, factIds, P-LATE buckets, and trap tags for bidirectional remediation on the site.
 function nclexProKbMeta(kb){
   const course=String((kb&&kb.metadata&&kb.metadata.course)||'').trim();
   const exam=String((kb&&kb.metadata&&kb.metadata.exam)||'').trim();
+  const quarter=typeof kbNormalizeQuarter==='function'?kbNormalizeQuarter(kb&&kb.metadata&&kb.metadata.quarter):String((kb&&kb.metadata&&kb.metadata.quarter)||'').trim();
+  const acuityTier=typeof kbNormalizeAcuityTier==='function'?kbNormalizeAcuityTier(kb&&kb.metadata&&kb.metadata.acuityTier):String((kb&&kb.metadata&&kb.metadata.acuityTier)||'').trim();
+  const examBlock=typeof kbNormalizeExamBlock==='function'?kbNormalizeExamBlock(kb&&kb.metadata&&kb.metadata.examBlock):String((kb&&kb.metadata&&kb.metadata.examBlock)||'').trim();
   const examKey=[course,exam].filter(Boolean).join(' · ');
-  // v24.0: honor kbResolveLegacyAssessBucket (separating bedside Look / pre-procedure Treat / Evaluate from Analyze) and read kbFactView so standalone entities inherit inferred concepts.
-  const canonBucket=(f,isMed)=>{
-    const b=typeof f==='string'?f:(f&&f.latteBucket);
-    if(b==='BriefPatho')return'Patho';
-    if(b==='Tests')return'Analyze';
-    if(b==='Treatments')return'Treat';
-    if(b==='Assess'){
-      if(f&&typeof f==='object'&&typeof kbResolveLegacyAssessBucket==='function')return kbResolveLegacyAssessBucket(f,isMed).bucket;
-      return'Analyze';
-    }
-    return b||'';
-  };
+  // v24.0: honor kbResolveLegacyAssessBucket via shared nclexProCanonBucket and read kbFactView so standalone entities inherit inferred concepts.
   const factMap=new Map(),condByNorm=new Map(),conceptByNorm=new Map();
   const normSlug=s=>String(s||'').replace(/([a-z0-9])([A-Z])/g,'$1 $2').replace(/[_-]+/g,' ').replace(/\s+/g,' ').trim().toLowerCase();
   const view=kb&&typeof kbFactView==='function'?kbFactView(kb):null;
@@ -116,7 +125,7 @@ function nclexProKbMeta(kb){
       factMap.set(fid,{
         id:fid,
         tier:Number(f.tier)||1,
-        bucket:canonBucket(f,isMed),
+        bucket:nclexProCanonBucket(f,{isMed,preserveUnknown:true}),
         trapRole:f.trapRole?String(f.trapRole).trim():'',
         clinicalLayer:f.clinicalLayer==='bridge'?'bridge':'rn',
         conditionName:g.entryRole==='concept'?'':gName,
@@ -152,10 +161,26 @@ function nclexProKbMeta(kb){
     }
     return{factIds:fids,plateBuckets:[...buckets],trapRoles:[...traps],conditionNames:[...conds],conceptNames:[...concepts],tier:bestTier||0,clinicalLayer:hasBridge&&!hasRn?'bridge':'rn'};
   };
-  return{course,exam,examKey,kbKey,factMap,condByNorm,conceptByNorm,normSlug,resolveFactMeta};
+  const bridges=typeof kbDeriveConceptBridges==='function'&&kb?kbDeriveConceptBridges(kb):[];
+  const resolveBridgeIds=(conditionNames=[],conceptNames=[],factIds=[])=>{
+    if(!bridges.length)return[];
+    const condNorms=new Set((conditionNames||[]).map(normSlug).filter(Boolean));
+    const concNorms=new Set((conceptNames||[]).map(normSlug).filter(Boolean));
+    const fidSet=new Set((factIds||[]).map(x=>String(x||'').trim().toLowerCase()).filter(Boolean));
+    const out=[];
+    for(const br of bridges){
+      const trigNorm=normSlug(br.triggerExemplarName||'');
+      const hitTrigger=trigNorm&&condNorms.has(trigNorm);
+      const hitPair=concNorms.has(normSlug(br.sourceConcept))&&concNorms.has(normSlug(br.targetConcept));
+      const hitFact=fidSet.size>0&&((br.mechanismFactIds||[]).some(id=>fidSet.has(String(id).toLowerCase()))||(br.slopeRedFlagFactIds||[]).some(id=>fidSet.has(String(id).toLowerCase())));
+      if(hitTrigger||hitPair||hitFact)out.push(br.bridgeId);
+    }
+    return out;
+  };
+  return{course,exam,quarter,acuityTier,examBlock,examKey,kbKey,factMap,condByNorm,conceptByNorm,normSlug,resolveFactMeta,bridges,resolveBridgeIds};
 }
 // v23.2 + v24.0: canonical trap-tag normalizer shared across Questions, Cases, Anki Flashcards, and FSRS Prescription analytics.
-const NCLEX_PRO_TRAP_TAG_MAP={'twin-cue':'TwinContrast','twin-rx-opposite':'TwinContrast','twincontrast':'TwinContrast','trend-slope':'TrendSlope','trendslope':'TrendSlope','pseudo-improvement':'PseudoImprovement','pseudoimprovement':'PseudoImprovement','therapy-overshoot':'TherapyOvershoot','therapyovershoot':'TherapyOvershoot','bedside-first':'BedsideFirst','first-action':'BedsideFirst','bedsidefirst':'BedsideFirst','ordered-escalation':'OrderedEscalation','orderedescalation':'OrderedEscalation','hold-triangle':'HoldTriangle','holdtriangle':'HoldTriangle','dynamic-monitor':'DynamicMonitor','dynamicmonitor':'DynamicMonitor','never-click':'NeverClick','neverclick':'NeverClick'};
+const NCLEX_PRO_TRAP_TAG_MAP=Object.freeze(Object.assign(Object.create(null),{'twin-cue':'TwinContrast','twin-rx-opposite':'TwinContrast','twincontrast':'TwinContrast','trend-slope':'TrendSlope','trendslope':'TrendSlope','pseudo-improvement':'PseudoImprovement','pseudoimprovement':'PseudoImprovement','therapy-overshoot':'TherapyOvershoot','therapyovershoot':'TherapyOvershoot','bedside-first':'BedsideFirst','first-action':'BedsideFirst','bedsidefirst':'BedsideFirst','ordered-escalation':'OrderedEscalation','orderedescalation':'OrderedEscalation','hold-triangle':'HoldTriangle','holdtriangle':'HoldTriangle','dynamic-monitor':'DynamicMonitor','dynamicmonitor':'DynamicMonitor','never-click':'NeverClick','neverclick':'NeverClick'}));
 function nclexProCanonTrapTag(raw){
   const s=String(raw||'').trim().replace(/^Trap::/i,'');
   if(!s)return'';
@@ -205,10 +230,22 @@ function ngBuildQuestionFactMap(batches){
       const kTxt=bKs.get(bq.num)||'';
       const p2Hit=p2Lines.filter(l=>new RegExp('^\\s*Q?'+bq.num+'\\b','i').test(l)).join(' ');
       const blob=bq.text+'\n'+kTxt+'\n'+p2Hit;
-      const ids=new Set([...blob.matchAll(/\bfact-\d+\b/gi)].map(m=>m[0].toLowerCase()));
-      for(const cm of blob.matchAll(/\bC(\d+)\b/gi)){
-        const mapped=cMap.get('C'+cm[1]);
-        if(mapped)for(const fid of mapped)ids.add(fid);
+      const refs=typeof ngExplicitReferences==='function'
+        ? ngExplicitReferences(blob)
+        : (()=>{
+            const out=new Set();
+            for(const m of blob.matchAll(/\bfact-[a-z0-9_-]+\b/gi))out.add(m[0].toLowerCase());
+            const re=/\b(?:sources?\s*:|cites?\b)\s*\[?\s*((?:C\d+|fact-[a-z0-9_-]+)(?:(?:\s*(?:,|;|\/|&|\band\b)\s*|\s+)(?:C\d+|fact-[a-z0-9_-]+))*)/gi;
+            for(const m of blob.matchAll(re))for(const r of m[1].matchAll(/C\d+|fact-[a-z0-9_-]+/gi))out.add(/^c/i.test(r[0])?r[0].toUpperCase():r[0].toLowerCase());
+            return out;
+          })();
+      const ids=new Set();
+      for(const ref of refs){
+        if(ref.startsWith('fact-'))ids.add(ref);
+        else{
+          const mapped=cMap.get(ref);
+          if(mapped)for(const fid of mapped)ids.add(fid);
+        }
       }
       if(ids.size)qFactMap.set(cumNum,[...ids]);
     }
@@ -222,7 +259,7 @@ function nclexProConvertWorksheet(ws,batches,kb,opts={}){
   const defaultName=[metaCourse,metaExam].filter(Boolean).join(' · ')||'NCLEX Study Suite Worksheet';
   const setName=String(opts.setName||defaultName).trim();
   const createdAt=new Date().toISOString();
-  const setId='set_ws_'+nclexProHashId(setName+'|'+createdAt.slice(0,16)).slice(3);
+  const setId='set_ws_'+nclexProHashId(setName+'|'+(km.kbKey||[metaCourse,metaExam].filter(Boolean).join('|'))).slice(3);
   const qBlocks=ngSplitNumbered((ws&&Array.isArray(ws.questions)?ws.questions:[]).join('\n\n'));
   const aBlocks=ngSplitNumbered((ws&&Array.isArray(ws.answers)?ws.answers:[]).join('\n\n'));
   const keyMap=new Map(aBlocks.map(b=>[b.num,ngParseKeyItem(b)]));
@@ -297,6 +334,7 @@ function nclexProConvertWorksheet(ws,batches,kb,opts={}){
 
     const diffB=Math.max(-1.8,Math.min(2.1,Math.round((baseB+(t==='sata'?0.35:t==='ordering'?0.4:0)+(isPri?0.25:0))*100)/100));
     const itemTags=nclexProComposeTags({tier:itemTier,conceptNames:tags.conceptNames,conditionNames:tags.conditionNames,plateBuckets:fm.plateBuckets,trapRoles:fm.trapRoles,clinicalLayer:fm.clinicalLayer,course:metaCourse,exam:metaExam,cjmm:key.cjmm||''});
+    const itemBridgeIds=km.resolveBridgeIds(tags.conditionNames,tags.conceptNames,fm.factIds);
     items.push({
       aiId:nclexProHashId(setName+'|'+parsed.stem+'|'+optsArr.join('|')),
       setId,setName,t,
@@ -319,12 +357,16 @@ function nclexProConvertWorksheet(ws,batches,kb,opts={}){
       course:metaCourse||undefined,
       exam:metaExam||undefined,
       examKey:km.examKey||undefined,
+      quarter:km.quarter||undefined,
+      acuityTier:km.acuityTier||undefined,
+      examBlock:km.examBlock||undefined,
+      bridgeIds:itemBridgeIds.length?itemBridgeIds:undefined,
       factIds:fm.factIds.length?fm.factIds:undefined,
       plateBuckets:fm.plateBuckets.length?fm.plateBuckets:undefined,
       trapRoles:fm.trapRoles.length?fm.trapRoles:undefined,
     });
   }
-  return{set:{setId,name:setName,kind:'worksheet',createdAt,updatedAt:createdAt,count:items.length,kbKey:km.kbKey||undefined,course:metaCourse||undefined,exam:metaExam||undefined,examKey:km.examKey||undefined},items,skipped};
+  return{set:{setId,name:setName,kind:'worksheet',createdAt,updatedAt:createdAt,count:items.length,kbKey:km.kbKey||undefined,course:metaCourse||undefined,exam:metaExam||undefined,examKey:km.examKey||undefined,quarter:km.quarter||undefined,acuityTier:km.acuityTier||undefined,examBlock:km.examBlock||undefined},items,skipped};
 }
 // v24.0: clean raw structured JSON export for NCLEX Generator worksheets (preserves id, stem, options, answer, per-option rationales, strategy, factIds, and audit status for clinical review).
 function ngWorksheetExportJson(ws,batches,kb){
@@ -373,7 +415,8 @@ function nclexProConvertExtractedQuestions(filtered,opts={}){
   const list=Array.isArray(filtered)?filtered:[];
   const setName=String(opts.setName||'Extracted NCLEX Review Questions').trim();
   const createdAt=new Date().toISOString();
-  const setId='set_ext_'+nclexProHashId(setName+'|'+createdAt.slice(0,16)).slice(3);
+  const firstQSeed=list.length&&list[0]&&list[0].question?String(list[0].question).slice(0,80):'';
+  const setId='set_ext_'+nclexProHashId(setName+'|'+list.length+'|'+firstQSeed).slice(3);
   const items=[];
   let skipped=0;
   for(let i=0;i<list.length;i++){
@@ -460,8 +503,11 @@ function nclexProConvertCaseStudy(cs,kb,opts={}){
   const metaCourse=km.course,metaExam=km.exam;
   const setName=String(opts.setName||([metaCourse,metaExam,title].filter(Boolean).join(' · '))).trim();
   const createdAt=new Date().toISOString();
-  const csId='AI-CS-'+nclexProHashId(title+'|'+rawCondName).slice(3,9).toUpperCase();
-  const setId='set_cs_'+nclexProHashId(setName+'|'+createdAt.slice(0,16)).slice(3);
+  const csNs=[km.kbKey,metaCourse,metaExam].filter(Boolean).join('|');
+  const csH1=nclexProHashId(csNs+'|'+title+'|'+rawCondName).slice(3);
+  const csH2=nclexProHashId('cs2|'+rawCondName+'|'+title+'|'+csNs).slice(3,7);
+  const csId='AI-CS-'+(csH1+csH2).toUpperCase();
+  const setId='set_cs_'+nclexProHashId(setName+'|'+csId).slice(3);
   const p=cs.patient||{};
   const clientLine=[p.age!=null&&String(p.age).trim()!==''?String(p.age)+' y/o':'',p.sex||'',p.background||''].filter(Boolean).join(', ');
   const diffBase=String(cs.difficulty||'').toLowerCase().includes('hard')||String(cs.difficulty||'').toLowerCase().includes('advanced')?0.95:String(cs.difficulty||'').toLowerCase().includes('easy')||String(cs.difficulty||'').toLowerCase().includes('foundational')?-0.2:0.5;
@@ -502,6 +548,7 @@ function nclexProConvertCaseStudy(cs,kb,opts={}){
       }
 
       const itemTags=nclexProComposeTags({tier:fm.tier||1,conceptNames:tags.conceptNames,conditionNames:tags.conditionNames,plateBuckets:fm.plateBuckets,trapRoles:fm.trapRoles,clinicalLayer:fm.clinicalLayer,course:metaCourse,exam:metaExam,cjmm:q.cjmmSkill||''});
+      const itemBridgeIds=km.resolveBridgeIds(tags.conditionNames,tags.conceptNames,fm.factIds);
       let item={
         aiId:nclexProHashId(csId+'|S'+stage.stageNumber+'|Q'+(qi+1)+'|'+(q.stem||'')),
         setId,setName,csId,csTitle:title,
@@ -521,6 +568,10 @@ function nclexProConvertCaseStudy(cs,kb,opts={}){
         course:metaCourse||undefined,
         exam:metaExam||undefined,
         examKey:km.examKey||undefined,
+        quarter:km.quarter||undefined,
+        acuityTier:km.acuityTier||undefined,
+        examBlock:km.examBlock||undefined,
+        bridgeIds:itemBridgeIds.length?itemBridgeIds:undefined,
         factIds:fm.factIds.length?fm.factIds:undefined,
         plateBuckets:fm.plateBuckets.length?fm.plateBuckets:undefined,
         trapRoles:fm.trapRoles.length?fm.trapRoles:undefined,
@@ -559,16 +610,19 @@ function nclexProConvertCaseStudy(cs,kb,opts={}){
         item.matrix={cols,rows,multi};
         item.cor=cor;
       }else if(qType==='Cloze'){
-        const blanks=[...new Set([...String(q.stem||'').matchAll(/\{\{(D\d+)\}\}/g)].map(m=>m[1]))];
+        const rawBlanks=[...String(q.stem||'').matchAll(/\{\{(D\d+)\}\}/g)].map(m=>m[1]);
+        const blanks=[...new Set(rawBlanks)];
         const groups=blanks.length?blanks:[...new Set(qOpts.map(o=>String(o.group||'').trim()).filter(Boolean))];
         const blankOpts=[],cor=[];
-        let badBlank=false;
-        for(const g of groups){
-          const gOpts=qOpts.filter(o=>String(o.group||'').trim()===g);
-          const ci=ansRaw.map(a=>gOpts.findIndex(o=>String(o.label||'').trim()===a)).find(i=>i>=0);
-          if(gOpts.length<2||ci===undefined){badBlank=true;break;}
-          blankOpts.push(gOpts.map(o=>o.text||''));
-          cor.push(ci);
+        let badBlank=Boolean(rawBlanks.length&&rawBlanks.length!==blanks.length)||!groups.length||ansRaw.length!==groups.length;
+        if(!badBlank){
+          for(const g of groups){
+            const gOpts=qOpts.filter(o=>String(o.group||'').trim()===g);
+            const gMatches=[...new Set(ansRaw.map(a=>gOpts.findIndex(o=>String(o.label||'').trim()===a)).filter(i=>i>=0))];
+            if(gOpts.length<2||gMatches.length!==1){badBlank=true;break;}
+            blankOpts.push(gOpts.map(o=>o.text||''));
+            cor.push(gMatches[0]);
+          }
         }
         if(!blankOpts.length||badBlank){skipped++;return;}
         item.t='ngn_cloze';
@@ -605,7 +659,7 @@ function nclexProConvertCaseStudy(cs,kb,opts={}){
       items.push(item);
     });
   }
-  return{set:{setId,name:setName,kind:'case_study',createdAt,updatedAt:createdAt,count:items.length,kbKey:km.kbKey||undefined,course:metaCourse||undefined,exam:metaExam||undefined,examKey:km.examKey||undefined},items,skipped};
+  return{set:{setId,name:setName,kind:'case_study',createdAt,updatedAt:createdAt,count:items.length,kbKey:km.kbKey||undefined,course:metaCourse||undefined,exam:metaExam||undefined,examKey:km.examKey||undefined,quarter:km.quarter||undefined,acuityTier:km.acuityTier||undefined,examBlock:km.examBlock||undefined},items,skipped};
 }
 
 // v22.5 (#8): deterministic Anki Cloze Deck -> NCLEX Pro Flashcard converter & E2E-encrypted /api/ai-flashcards sync.
@@ -688,6 +742,7 @@ function nclexProConvertAnkiDeck(notes,batch,kb,opts={}){
     const noteId='fcn_'+nclexProHashId(deckName+'|'+rawText).slice(3);
 
     const cardTags=nclexProComposeTags({tier:finalTier,conceptNames:lookup.conceptNames,conditionNames:lookup.conditionNames,plateBuckets:finalBucket?[finalBucket]:fm.plateBuckets,trapRoles:[...trapTags],clinicalLayer,course:metaCourse,exam:metaExam,extraTags:tagTokens});
+    const cardBridgeIds=km.resolveBridgeIds(lookup.conditionNames,lookup.conceptNames,fm.factIds);
     for(const ord of ords){
       const cardId='fc_'+nclexProHashId(deckName+'|'+rawText+'|c'+ord).slice(3);
       cards.push({
@@ -711,11 +766,15 @@ function nclexProConvertAnkiDeck(notes,batch,kb,opts={}){
         course:metaCourse||undefined,
         exam:metaExam||undefined,
         examKey:km.examKey||undefined,
+        quarter:km.quarter||undefined,
+        acuityTier:km.acuityTier||undefined,
+        examBlock:km.examBlock||undefined,
+        bridgeIds:cardBridgeIds.length?cardBridgeIds:undefined,
       });
     }
   }
   // v22.6: stamp both cardCount and count plus updatedAt so NCLEX Pro displays accurate deck counts and honors LWW deck-replacement sync.
-  return{deck:{deckId,name:deckName,noteCount,cardCount:cards.length,count:cards.length,createdAt,updatedAt:createdAt,kbKey:km.kbKey||undefined,course:metaCourse||undefined,exam:metaExam||undefined,examKey:km.examKey||undefined},cards};
+  return{deck:{deckId,name:deckName,noteCount,cardCount:cards.length,count:cards.length,createdAt,updatedAt:createdAt,kbKey:km.kbKey||undefined,course:metaCourse||undefined,exam:metaExam||undefined,examKey:km.examKey||undefined,quarter:km.quarter||undefined,acuityTier:km.acuityTier||undefined,examBlock:km.examBlock||undefined},cards};
 }
 function nclexProBuildFlashcardsExportJson(payload){
   const decks=Array.isArray(payload.decks)?payload.decks:(payload.deck?[payload.deck]:[]);
@@ -827,9 +886,10 @@ function nclexProCompactCaseClinicalData(items){
   const fields=['history','vitals','labs','orders','notes'];
   return (items||[]).map(raw=>{
     if(!raw||!raw.csId||!raw.cd||typeof raw.cd!=='object')return raw;
-    const prev=prevByCase.get(raw.csId);
+    const caseKey=(raw.setId||'')+'|'+raw.csId;
+    const prev=prevByCase.get(caseKey);
     const cur=raw.cd;
-    prevByCase.set(raw.csId,{...cur});
+    prevByCase.set(caseKey,{...cur});
     if(!prev){
       const {cd,...rest}=raw;
       return {...rest,cdDelta:{...cd}};
@@ -939,7 +999,11 @@ async function _nclexProOptimisticSync({url,passphrase,endpoint,blobKey,onStatus
       if(!remoteRec){
         onStatus?.(attempt===0?loadLabel:'Sync conflict detected — re-merging latest vault state…');
         const getRes=await nclexProFetch(session.base+endpoint,{headers:{'X-Vault-Token':session.token},cache:'no-store'},session.base);
-        if(getRes.status===401){nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');}
+        if(getRes.status===401){
+          if(getRes.headers&&getRes.headers.get&&getRes.headers.get('X-Proxy-Source')==='suite-auth')throw new Error('Study Suite vault session expired. Unlock Study Suite again.');
+          nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');
+        }
+        if(getRes.status===429){const ra=getRes.headers&&getRes.headers.get&&getRes.headers.get('Retry-After');throw new Error('NCLEX Pro rate-limited (HTTP 429'+(ra?' — retry after '+ra+'s':'')+').');}
         if(!getRes.ok)throw new Error('Failed to read '+endpoint+' ('+getRes.status+').');
         remoteRec=await getRes.json();
       }else{
@@ -950,16 +1014,19 @@ async function _nclexProOptimisticSync({url,passphrase,endpoint,blobKey,onStatus
       const built=mergeAndBuild(existing);
       onStatus?.(uploadLabel);
       const encPayload=await session.encryptJson(built.merged,blobKey);
-      if(encPayload.length>NCLEX_PRO_MAX_UPLOAD_BYTES){
+      const putBodyStr=JSON.stringify({...built.putBody(encPayload),expectedRev,encVer:2});
+      if(encPayload.length>NCLEX_PRO_MAX_UPLOAD_BYTES||putBodyStr.length>NCLEX_PRO_MAX_UPLOAD_BYTES+16*1024){
         const mb=(encPayload.length/(1024*1024)).toFixed(2);
         throw new Error('Encrypted upload ('+mb+' MB) exceeds NCLEX Pro\'s 6 MB cloud sync limit. Remove older AI sets or decks in NCLEX Pro to free space.');
       }
       const putRes=await nclexProFetch(session.base+endpoint,{
         method:'PUT',
         headers:{'Content-Type':'application/json','X-Vault-Token':session.token},
-        body:JSON.stringify({...built.putBody(encPayload),expectedRev,encVer:2}),
+        body:putBodyStr,
       },session.base);
+      if(putRes.status===401&&putRes.headers&&putRes.headers.get&&putRes.headers.get('X-Proxy-Source')==='suite-auth')throw new Error('Study Suite vault session expired. Unlock Study Suite again.');
       if(putRes.status===401){nclexProClearVaultKeyCache();throw new Error('Upload failed (401 — passphrase rotated or unauthorized).');}
+      if(putRes.status===429){const ra=putRes.headers&&putRes.headers.get&&putRes.headers.get('Retry-After');throw new Error('Upload rate-limited (HTTP 429'+(ra?' — retry after '+ra+'s':'')+').');}
       if(putRes.status===413)throw new Error('Upload rejected (HTTP 413 — exceeds 6 MB cloud sync limit). Prune old sets/decks in NCLEX Pro and retry.');
       if(putRes.status===409&&attempt<2){
         const cBody=await putRes.json().catch(()=>null);
@@ -1067,12 +1134,13 @@ async function nclexProSyncFlashcardsToCloud(payload,{url=NCLEX_PRO_DEFAULT_URL,
     },
   });
 }
-async function nclexProRunFlashcardUiSync(buildPayload,passphrase,setSyncState,vaultUrl){
+async function nclexProRunFlashcardUiSync(buildPayload,passphrase,setSyncState,vaultUrl,onSynced){
   const payload=buildPayload();
   if(!(payload&&Array.isArray(payload.cards)&&payload.cards.length)){setSyncState({busy:false,msg:'',err:'No kept cloze flashcards found to sync.'});return;}
   setSyncState({busy:true,msg:'Encrypting & syncing flashcards…',err:''});
   try{
     const res=await nclexProSyncFlashcardsToCloud(payload,{url:vaultUrl,passphrase,onStatus:m=>setSyncState({busy:true,msg:m,err:''})});
+    if(typeof onSynced==='function')try{onSynced();}catch{}
     setSyncState({busy:false,msg:`Synced ${res.syncedCount} review flashcard(s) as "${payload.deck?.name||'Deck'}" to NCLEX Pro (${res.totalCardCount} total across ${res.totalDeckCount} deck(s) — linked by fact ID & topic for bidirectional Q ↔ Card remediation).`,err:''});
   }catch(e){setSyncState({busy:false,msg:'',err:e?.message||String(e)});}
 }
@@ -1094,6 +1162,249 @@ async function nclexProRunUiSync(buildPayload,passphrase,setSyncState,kindLabel,
 function nclexProDownloadJson(payload,filename){
   if(!(payload&&Array.isArray(payload.items)&&payload.items.length))return;
   downloadBlob(new Blob([nclexProBuildExportJson(payload)],{type:'application/json'}),filename);
+}
+// v25.1: deterministic zero-LLM Relational KB Study Graph compiler (`ai_kb_graph:v1`) & E2E-encrypted `/api/ai-kb` sync.
+// Projects any P-LATE KB into parent Concept Baselines + Exemplar Deltas + 4-Pillar Exam Traps + Showdown Contrast Strips
+// + Concept Bridges while enforcing the RN-Exam Firewall (isolating clinicalLayer === 'bridge' into npBridge[] or stripping completely).
+function nclexProCompileKbBrief(kb,opts={}){
+  if(!kb||typeof kb!=='object')throw new Error('No Knowledge Base available to compile.');
+  const stripNpBridge=Boolean(opts&&opts.stripNpBridge);
+  const km=nclexProKbMeta(kb);
+  const slug=s=>typeof kbSlug==='function'?kbSlug(s):String(s||'item').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');
+  const norm=s=>String(s||'').replace(/\s+/g,' ').trim().toLowerCase();
+  const emptyPlate=()=>({Patho:[],Look:[],Analyze:[],Treat:[],Educate:[]});
+  const canonBucket=b=>nclexProCanonBucket(b,{fallback:'Analyze'});
+  const compactFact=f=>({
+    id:String(f.id||'').trim().toLowerCase(),
+    text:String(f.text||'').replace(/\s+/g,' ').trim(),
+    tier:Number(f.tier)||1,
+    ...(f.subtype?{subtype:String(f.subtype)}:{}) ,
+    ...(f.conceptScope?{conceptScope:String(f.conceptScope)}:{}),
+    ...(f.trapRole?{trapRole:String(f.trapRole)}:{}),
+    ...(f.contrastWith?{contrastWith:String(f.contrastWith)}:{}),
+    ...(f.plateSlot?{plateSlot:String(f.plateSlot)}:{}),
+    ...(typeof kbSourceText==='function'&&kbSourceText(f)?{sourceRef:kbSourceText(f)}:{}),
+  });
+
+  const rawConds=Array.isArray(kb.conditions)?kb.conditions:[];
+  const view=typeof kbFactView==='function'?kbFactView(kb):{conditions:rawConds};
+  // RN-Exam Firewall: strip bridge-layer facts from the projection view passed into kbProjectExamTraps.
+  const rnViewConditions=(view&&Array.isArray(view.conditions)?view.conditions:rawConds).map(g=>!g?g:({
+    ...g,
+    facts:(Array.isArray(g.facts)?g.facts:[]).filter(f=>f&&f.clinicalLayer!=='bridge'),
+  }));
+  const rnCondById=new Map(rnViewConditions.filter(g=>g&&!g.entityKind&&g.id).map(g=>[String(g.id),g]));
+
+  const concepts=Object.create(null);
+  const exemplars=Object.create(null);
+  const ensureConcept=(name,rawEntry=null)=>{
+    const clean=String(name||'').replace(/\s+/g,' ').trim();
+    if(!clean)return '';
+    const key=slug(clean)||'concept';
+    if(!Object.prototype.hasOwnProperty.call(concepts,key)){
+      concepts[key]={
+        conceptKey:key,
+        title:clean,
+        aliases:Array.isArray(rawEntry&&rawEntry.aliases)?rawEntry.aliases.slice():[],
+        ...(rawEntry&&rawEntry.inheritedFromKbKey?{inheritedFromKbKey:rawEntry.inheritedFromKbKey}:{}),
+        ...(rawEntry&&rawEntry.inheritedQuarter?{inheritedQuarter:rawEntry.inheritedQuarter}:{}),
+        baselinePlate:emptyPlate(),
+        npBridge:[],
+        exemplarKeys:[],
+      };
+    }
+    return key;
+  };
+
+  // First pass: populate declared Concept Overview nodes (entryRole === 'concept')
+  for(const c of rawConds){
+    if(!c||c.entityKind||c.entryRole!=='concept')continue;
+    const cKey=ensureConcept(c.name,c);
+    if(!cKey)continue;
+    const node=concepts[cKey];
+    for(const f of (Array.isArray(c.facts)?c.facts:[])){
+      if(!f||!String(f.text||'').trim())continue;
+      const item=compactFact(f);
+      if(f.clinicalLayer==='bridge'){
+        if(!stripNpBridge)node.npBridge.push({...item,bucket:canonBucket(f.latteBucket)});
+      }else{
+        node.baselinePlate[canonBucket(f.latteBucket)].push(item);
+      }
+    }
+  }
+
+  // Second pass: compile Exemplars (and plain conditions) with deltaPlate, examTraps, contrastStrip, and isolated npBridge
+  const exNameToKey=new Map();
+  const realExemplars=rawConds.filter(c=>c&&!c.entityKind&&c.entryRole!=='concept');
+  for(const c of realExemplars){
+    const title=String(c.name||'').replace(/\s+/g,' ').trim();
+    if(!title)continue;
+    const deltaPlate=emptyPlate();
+    const npBridge=[];
+    let rnFactCount=0;
+    for(const f of (Array.isArray(c.facts)?c.facts:[])){
+      if(!f||!String(f.text||'').trim())continue;
+      const item=compactFact(f);
+      if(f.clinicalLayer==='bridge'){
+        if(!stripNpBridge)npBridge.push({...item,bucket:canonBucket(f.latteBucket)});
+      }else{
+        deltaPlate[canonBucket(f.latteBucket)].push(item);
+        rnFactCount++;
+      }
+    }
+    // v25.1: when stripNpBridge removes all facts from a bridge-only exemplar, omit the empty ghost shell cleanly.
+    if(stripNpBridge&&rnFactCount===0&&npBridge.length===0)continue;
+    let exKey=slug(title)||slug(c.id)||'exemplar';
+    let dupN=2;
+    while(Object.prototype.hasOwnProperty.call(exemplars,exKey))exKey=(slug(title)||'exemplar')+'-'+(dupN++);
+    exNameToKey.set(norm(title),exKey);
+    for(const al of (c.aliases||[]))if(al)exNameToKey.set(norm(al),exKey);
+    const parentConceptTitle=String(c.concept||'').replace(/\s+/g,' ').trim();
+    const parentConceptKey=parentConceptTitle?ensureConcept(parentConceptTitle):'';
+    if(parentConceptKey&&!concepts[parentConceptKey].exemplarKeys.includes(exKey)){
+      concepts[parentConceptKey].exemplarKeys.push(exKey);
+    }
+    const secKeys=[];
+    for(const rc of (Array.isArray(c.relatedConcepts)?c.relatedConcepts:[])){
+      const rk=slug(rc);
+      if(rk&&rk!==parentConceptKey&&!secKeys.includes(rk))secKeys.push(rk);
+    }
+    const rnEntry=rnCondById.get(String(c.id))||{...c,facts:(c.facts||[]).filter(f=>f&&f.clinicalLayer!=='bridge')};
+    const trapProj=typeof kbProjectExamTraps==='function'?kbProjectExamTraps(rnEntry,kb,{allConditions:rnViewConditions}):null;
+    const rnFacts=Array.isArray(rnEntry.facts)?rnEntry.facts:[];
+    const examTraps={
+      twinContrast:rnFacts.filter(f=>f.trapRole==='twin-cue'||f.trapRole==='twin-rx-opposite'||f.contrastWith).map(compactFact),
+      actionSplit:rnFacts.filter(f=>f.trapRole==='bedside-first'||f.trapRole==='ordered-escalation').map(compactFact),
+      holdAndNever:rnFacts.filter(f=>f.trapRole==='hold-triangle'||f.trapRole==='dynamic-monitor'||f.trapRole==='never-click'||f.factType==='contraindication').map(compactFact),
+      slopeRedFlags:rnFacts.filter(f=>f.trapRole==='trend-slope'||f.trapRole==='pseudo-improvement'||f.trapRole==='therapy-overshoot').map(compactFact),
+    };
+    const cs=trapProj&&trapProj.contrastStrip?{
+      selfName:trapProj.contrastStrip.selfName,
+      partnerName:trapProj.contrastStrip.partnerName,
+      selfCue:trapProj.contrastStrip.selfCue,
+      partnerCue:trapProj.contrastStrip.partnerCue,
+      selfRx:trapProj.contrastStrip.selfRx,
+      partnerRx:trapProj.contrastStrip.partnerRx,
+      factIds:trapProj.contrastStrip.factIds||[],
+    }:null;
+    const rawPartners=[...(Array.isArray(c.contrastPartners)?c.contrastPartners:[]),...((trapProj&&trapProj.partnerNames)||[])];
+    exemplars[exKey]={
+      exemplarKey:exKey,
+      id:String(c.id||exKey),
+      title,
+      aliases:Array.isArray(c.aliases)?c.aliases.slice():[],
+      parentConceptKey,
+      parentConceptTitle,
+      secondaryConceptKeys:secKeys,
+      acuityTier:km.acuityTier||'',
+      quarter:km.quarter||'',
+      examBlock:km.examBlock||'',
+      deltaPlate,
+      examTraps,
+      contrastStrip:cs,
+      differentialCompareKeys:rawPartners,
+      npBridge,
+    };
+  }
+  // Resolve differentialCompareKeys from display names -> canonical exemplarKeys (plus sibling fallback under same concept)
+  for(const ex of Object.values(exemplars)){
+    const resolved=[];
+    for(const rawName of (ex.differentialCompareKeys||[])){
+      const k=exNameToKey.get(norm(rawName))||slug(rawName);
+      if(k&&k!==ex.exemplarKey&&Object.prototype.hasOwnProperty.call(exemplars,k)&&!resolved.includes(k))resolved.push(k);
+    }
+    if(resolved.length<2&&ex.parentConceptKey&&concepts[ex.parentConceptKey]){
+      for(const sibKey of concepts[ex.parentConceptKey].exemplarKeys){
+        if(sibKey!==ex.exemplarKey&&!resolved.includes(sibKey))resolved.push(sibKey);
+        if(resolved.length>=3)break;
+      }
+    }
+    ex.differentialCompareKeys=resolved;
+  }
+
+  const conceptBridges=typeof kbDeriveConceptBridges==='function'?kbDeriveConceptBridges(kb):[];
+  const kbKey=km.kbKey||nclexProHashId([km.course,km.exam,km.quarter,Object.keys(exemplars).join(',')].join('|'));
+  return{
+    version:'1.0',
+    kind:'ai_kb_graph',
+    kbKey,
+    updatedAt:new Date().toISOString(),
+    meta:{
+      course:km.course||'',
+      exam:km.exam||'',
+      quarter:km.quarter||'',
+      acuityTier:km.acuityTier||'',
+      examBlock:km.examBlock||'',
+      rnFirewallActive:true,
+      stripNpBridge,
+    },
+    concepts:{...concepts},
+    exemplars:{...exemplars},
+    conceptBridges,
+  };
+}
+function nclexProBuildKbBriefExportJson(brief){
+  if(!brief||typeof brief!=='object')return'';
+  const kbKey=String(brief.kbKey||'').trim();
+  const kbs=kbKey?{[kbKey]:brief}:{};
+  return JSON.stringify({version:'1.0',kind:'ai_kb_graph',updatedAt:brief.updatedAt||new Date().toISOString(),deletedKbIds:[],deletedKbAt:{},kbs},null,2);
+}
+async function nclexProSyncKbToCloud(kbOrBrief,{url=NCLEX_PRO_DEFAULT_URL,passphrase='',stripNpBridge=false,onStatus}={}){
+  const brief=(kbOrBrief&&kbOrBrief.kind==='ai_kb_graph'&&kbOrBrief.exemplars)?kbOrBrief:nclexProCompileKbBrief(kbOrBrief,{stripNpBridge});
+  const kbKey=String(brief.kbKey||'').trim();
+  if(!kbKey)throw new Error('Could not compile a valid KB Study Graph key.');
+  const exCount=Object.keys(brief.exemplars||{}).length;
+  const conceptCount=Object.keys(brief.concepts||{}).length;
+  const bridgeCount=Array.isArray(brief.conceptBridges)?brief.conceptBridges.length:0;
+  return _nclexProOptimisticSync({
+    url,passphrase,endpoint:'/api/ai-kb',blobKey:'ai_kb:v1',onStatus,
+    loadLabel:'Loading existing synced KB Study Graphs…',
+    uploadLabel:'Encrypting & uploading KB Study Graph ('+conceptCount+' concept(s), '+exCount+' exemplar(s))…',
+    mergeAndBuild:(existingRaw)=>{
+      const existing=(existingRaw&&typeof existingRaw==='object')?existingRaw:{version:'1.0',kbs:{},deletedKbIds:[],deletedKbAt:{}};
+      const delKbAt=nclexProNormalizeTombstoneMap(existing.deletedKbAt,existing.deletedKbIds,existing.updatedAt);
+      delete delKbAt[kbKey];
+      const nextKbs=Object.create(null);
+      const srcKbs=(existing.kbs&&typeof existing.kbs==='object'&&!Array.isArray(existing.kbs))?existing.kbs:{};
+      for(const [k,v] of Object.entries(srcKbs)){
+        if(_nclexProBadKey(k)||!v||typeof v!=='object')continue;
+        const ts=String(v.updatedAt||existing.updatedAt||'');
+        if(Object.prototype.hasOwnProperty.call(delKbAt,k)&&(!ts||delKbAt[k]>=ts))continue;
+        nextKbs[k]=v;
+      }
+      const nowIso=new Date().toISOString();
+      nextKbs[kbKey]={...brief,kbKey,updatedAt:nowIso};
+      const merged={
+        version:'1.0',
+        kind:'ai_kb_graph',
+        updatedAt:nowIso,
+        deletedKbIds:Object.keys(delKbAt),
+        deletedKbAt:delKbAt,
+        kbs:{...nextKbs},
+      };
+      return{
+        merged,
+        putBody:(encPayload)=>({payload:encPayload,kbCount:Object.keys(merged.kbs).length}),
+        summarize:(saved)=>({ok:true,kbKey,conceptCount,exemplarCount:exCount,bridgeCount,totalKbCount:Object.keys(merged.kbs).length,rev:saved.rev}),
+      };
+    },
+  });
+}
+async function nclexProRunKbUiSync(kb,passphrase,setSyncState,vaultUrl,opts={}){
+  if(!kb||!Array.isArray(kb.conditions)||!kb.conditions.length){
+    setSyncState({busy:false,msg:'',err:'Build or load a Knowledge Base first.'});
+    return;
+  }
+  setSyncState({busy:true,msg:'Compiling & encrypting KB Study Graph…',err:''});
+  try{
+    const res=await nclexProSyncKbToCloud(kb,{url:vaultUrl,passphrase,stripNpBridge:Boolean(opts&&opts.stripNpBridge),onStatus:m=>setSyncState({busy:true,msg:m,err:''})});
+    setSyncState({busy:false,msg:`Synced KB Study Graph to NCLEX Pro (${res.conceptCount} concept(s) · ${res.exemplarCount} exemplar(s) · ${res.bridgeCount} bridge(s) · ${res.totalKbCount} KB(s) in vault).`,err:''});
+  }catch(e){setSyncState({busy:false,msg:'',err:e?.message||String(e)});}
+}
+function nclexProDownloadKbBriefJson(kb,filename='NCLEX-Pro-Sync-KB-Brief.json',opts={}){
+  if(!kb||!Array.isArray(kb.conditions)||!kb.conditions.length)return;
+  const brief=nclexProCompileKbBrief(kb,opts);
+  downloadBlob(new Blob([nclexProBuildKbBriefExportJson(brief)],{type:'application/json'}),filename);
 }
 // v22.6 + v24.0: Closed-loop NCLEX Pro FSRS-7 dual-trace Weak-Tag Prescription analyzer (with FSRS-5 fallback for legacy records), E2E-decrypted cloud pull, and Step 01 prescription bridge.
 function nclexProStableAiNumericId(aiId){
@@ -1132,7 +1443,7 @@ function nclexProFsrsRetrievability(sr,nowMs=Date.now(),extraDays=0,fsrsOpt=null
     if(t<=0)return 1;
     const sdDelta=clamp(-0.06,0.08,Number(p&&p.shortDecayDelta)||0);
     const dDelta=clamp(-0.04,0.06,Number(p&&p.decayDelta)||0);
-    const ddDelta=clamp(-0.12,0.12,Number(p&&p.diffDecayDelta)||0);
+    const ddDelta=(fsrsOpt&&Number(fsrsOpt.version)>=4)?clamp(-0.12,0.12,Number(p&&p.diffDecayDelta)||0):0;
     const w23=clamp(0.05,0.40,_NCLEX_FSRS7_W[23]+sdDelta);
     const w24=clamp(0.025,0.25,_NCLEX_FSRS7_W[24]+dDelta);
     const w32=clamp(0.25,0.85,_NCLEX_FSRS7_W[32]+ddDelta);
@@ -1144,8 +1455,8 @@ function nclexProFsrsRetrievability(sr,nowMs=Date.now(),extraDays=0,fsrsOpt=null
     const dLong=clamp(0.015,4.0,w24);
     const w26=clamp(0.05,0.995,_NCLEX_FSRS7_W[26]);
     const fLong=Math.max(1e-6,Math.pow(w26,-1/dLong)-1);
-    const effSLong=Math.max(0.01,effSL*Math.exp((w32-0.3)*(dVal-5)));
-    const rLong=Math.pow(1+(fLong*t)/effSLong,-dLong);
+    const dTimescale=Math.exp((w32-0.3)*(dVal-5));
+    const rLong=Math.pow(1+(fLong*t*dTimescale)/effSL,-dLong);
     const wLong=Math.max(1e-6,_NCLEX_FSRS7_W[28]*Math.pow(effSL,_NCLEX_FSRS7_W[30])*Math.exp((_NCLEX_FSRS7_W[31]-0.5)*(dVal-5)));
     const r=clamp(0,1,(wShort*rShort+wLong*rLong)/(wShort+wLong));
     return Number.isFinite(r)?r:0;
@@ -1167,22 +1478,24 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
   }
   if(!doc||typeof doc!=='object')throw new Error('Invalid NCLEX Pro payload.');
   const norm=s=>String(s||'').replace(/([a-z0-9])([A-Z])/g,'$1 $2').replace(/[_-]+/g,' ').replace(/\s+/g,' ').trim().toLowerCase();
-  const canonBucket=b=>{
-    const k=norm(b);
-    if(k==='patho'||k==='briefpatho'||k==='brief patho')return'Patho';
-    if(k==='look')return'Look';
-    if(k==='analyze'||k==='tests'||k==='assess')return'Analyze';
-    if(k==='treat'||k==='treatments')return'Treat';
-    if(k==='educate')return'Educate';
-    return'';
-  };
+  const canonBucket=b=>nclexProCanonBucket(b,{fallback:''});
 
   let rx=null;
   if(doc.kind==='nclex_pro_weak_tag_prescription'||Array.isArray(doc.weakConditions)){
+    const rawTrapsByPillar=doc.weakTrapsByPillar&&typeof doc.weakTrapsByPillar==='object'&&!Array.isArray(doc.weakTrapsByPillar)?doc.weakTrapsByPillar:{};
+    const cleanTrapsByPillar=Object.create(null);
+    for(const [pk,pv] of Object.entries(rawTrapsByPillar)){
+      if(_nclexProBadKey(pk))continue;
+      const n=Number(pv);
+      if(Number.isFinite(n)&&n>0)cleanTrapsByPillar[pk]=Math.trunc(n);
+    }
     rx={
+      version:String(doc.version||'1.0'),
       scopeName:String(doc.scopeName||'NCLEX Pro Prescription'),
       examDate:doc.examDate||null,
       daysToExam:typeof doc.daysToExam==='number'?doc.daysToExam:null,
+      quarter:typeof doc.quarter==='string'?doc.quarter:'',
+      examBlock:typeof doc.examBlock==='string'?doc.examBlock:'',
       weakConditions:Array.isArray(doc.weakConditions)?doc.weakConditions:[],
       weakConcepts:Array.isArray(doc.weakConcepts)?doc.weakConcepts:[],
       weakBuckets:(Array.isArray(doc.weakBuckets)?doc.weakBuckets:[]).map(canonBucket).filter(Boolean),
@@ -1190,8 +1503,12 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
       weakFactIds:Array.isArray(doc.weakFactIds)?doc.weakFactIds:[],
       // v22.6: preserve scoped {kbKey, factId} objects in leechFactIds instead of coercing them to "[object object]".
       leechFactIds:Array.isArray(doc.leechFactIds)?doc.leechFactIds.filter(Boolean):[],
+      conceptCri:Array.isArray(doc.conceptCri)?doc.conceptCri:[],
+      weakCjmms:Array.isArray(doc.weakCjmms)?doc.weakCjmms.filter(Boolean):[],
+      weakBridges:Array.isArray(doc.weakBridges)?doc.weakBridges.filter(Boolean):[],
+      weakTrapsByPillar:{...cleanTrapsByPillar},
     };
-  }else if(doc.questionHistory||doc.flashcardSr||doc.conditionTotals||Array.isArray(doc.sessions)){
+  }else if(doc.questionHistory||doc.flashcardSr||doc.conditionTotals||Array.isArray(doc.sessions)||Array.isArray(doc.attemptLog)){
     // Derive Weak-Tag Prescription deterministically from raw progress:v2 + optional aiBank & aiFlashcards using prototype-safe maps and FSRS-7 dual-trace retrievability.
     const condAgg=new Map(),concAgg=new Map(),bucketLoss=Object.create(null),trapLoss=Object.create(null),weakFactMap=new Map();
     const fsrsOpt=doc.fsrsOpt||null;
@@ -1296,16 +1613,77 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
     }).sort((a,b)=>String(a.examDate).localeCompare(String(b.examDate)));
     const soonest=upcomingDecks[0]||null;
     const daysToExam=soonest?Math.round((_nclexProParseLocalDateMs(soonest.examDate)-nowDayMs)/86400000):null;
+    // v25.1: derive 4-Dimensional Spiral telemetry (NCJMM 6-step, weak Concept Bridges, and 4-Pillar Trap hits) from progress.attemptLog / progress.spiralTotals.
+    const cjAgg=new Map(),bridgeAgg=new Map(),trapPillars=Object.create(null);
+    const canonPillar=raw=>{
+      const ct=nclexProCanonTrapTag(raw);
+      if(!ct)return'';
+      if(ct==='TwinContrast')return'TwinContrast';
+      if(ct==='BedsideFirst'||ct==='OrderedEscalation')return'ActionSplit';
+      if(ct==='HoldTriangle'||ct==='DynamicMonitor'||ct==='NeverClick')return'HoldNever';
+      if(ct==='TrendSlope'||ct==='PseudoImprovement'||ct==='TherapyOvershoot')return'SlopeRedFlag';
+      if(/delegat|scope/i.test(ct))return'DelegationScope';
+      return ct;
+    };
+    const attempts=Array.isArray(doc.attemptLog)?doc.attemptLog:[];
+    for(const ev of attempts){
+      if(!ev||typeof ev!=='object')continue;
+      const sc=typeof ev.sc==='number'&&Number.isFinite(ev.sc)?Math.max(0,Math.min(1,ev.sc)):(ev.ok?1:0);
+      if(ev.cj&&typeof ev.cj==='string'){
+        const step=ev.cj.trim();
+        if(step){
+          const rec=cjAgg.get(step)||{step,scoreSum:0,total:0};
+          rec.scoreSum+=sc;rec.total++;
+          cjAgg.set(step,rec);
+        }
+      }
+      if(ev.bid&&typeof ev.bid==='string'){
+        const bid=ev.bid.trim();
+        if(bid){
+          const rec=bridgeAgg.get(bid)||{bridgeId:bid,scoreSum:0,total:0,concepts:Array.isArray(ev.c)?ev.c.slice():[]};
+          rec.scoreSum+=sc;rec.total++;
+          bridgeAgg.set(bid,rec);
+        }
+      }
+      if(!ev.ok&&ev.tr){
+        const ct=nclexProCanonTrapTag(ev.tr);
+        if(ct&&!_nclexProBadKey(ct))trapLoss[ct]=(trapLoss[ct]||0)+0.8;
+        const pil=canonPillar(ev.tr);
+        if(pil&&!_nclexProBadKey(pil))trapPillars[pil]=(trapPillars[pil]||0)+1;
+      }
+    }
+    if(!attempts.length&&doc.spiralTotals&&typeof doc.spiralTotals==='object'){
+      const stNcj=doc.spiralTotals.ncjmm&&typeof doc.spiralTotals.ncjmm==='object'?doc.spiralTotals.ncjmm:{};
+      for(const [step,val] of Object.entries(stNcj)){
+        if(_nclexProBadKey(step)||!val||!val.t)continue;
+        cjAgg.set(step,{step,scoreSum:Number(val.c)||0,total:Number(val.t)||0});
+      }
+      const stTraps=doc.spiralTotals.trapPillars&&typeof doc.spiralTotals.trapPillars==='object'?doc.spiralTotals.trapPillars:{};
+      for(const [pk,val] of Object.entries(stTraps)){
+        if(_nclexProBadKey(pk))continue;
+        const n=typeof val==='number'?val:Number(val&&val.misses);
+        if(Number.isFinite(n)&&n>0)trapPillars[pk]=Math.trunc(n);
+      }
+    }
+    const weakCjmms=[...cjAgg.values()].filter(x=>x.total>0).map(x=>({step:x.step,accuracyPct:Math.round((x.scoreSum/x.total)*100),total:x.total})).filter(x=>x.accuracyPct<82).sort((a,b)=>a.accuracyPct-b.accuracyPct).slice(0,4);
+    const weakBridges=[...bridgeAgg.values()].filter(x=>x.total>0).map(x=>({bridgeId:x.bridgeId,accuracyPct:Math.round((x.scoreSum/x.total)*100),total:x.total,concepts:x.concepts})).filter(x=>x.accuracyPct<82).sort((a,b)=>a.accuracyPct-b.accuracyPct).slice(0,6);
     rx={
+      version:'2.0',
       scopeName:soonest?soonest.name:'NCLEX Pro Cloud Progress',
       examDate:soonest?soonest.examDate:null,
       daysToExam,
+      quarter:'',
+      examBlock:'',
       weakConditions,
       weakConcepts,
       weakBuckets:Object.entries(bucketLoss).filter(([,v])=>v>0).sort((a,b)=>b[1]-a[1]).map(([k])=>k),
       weakTraps:Object.entries(trapLoss).filter(([,v])=>v>0).sort((a,b)=>b[1]-a[1]).map(([k])=>k).slice(0,8),
       weakFactIds:weakFacts,
       leechFactIds:weakFacts.filter(f=>f.isLeech).map(f=>f.kbKey?{kbKey:f.kbKey,factId:f.factId}:f.factId),
+      conceptCri:[],
+      weakCjmms,
+      weakBridges,
+      weakTrapsByPillar:{...trapPillars},
     };
   }else{
     throw new Error('Unrecognized JSON format: expected an NCLEX Pro Weak-Tag Prescription or Progress backup.');
@@ -1396,6 +1774,30 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
     if(entry&&entry.concept)tryMatchConcept(entry.concept);
   }
 
+  // v25.1: match weak Concept Bridges against active KB derived bridges & incorporate weakest NCJMM steps into focusContextText.
+  const matchedBridges=[];
+  const seenBridgeId=new Set();
+  const kbBridges=Array.isArray(km.bridges)?km.bridges:[];
+  for(const wb of (rx.weakBridges||[])){
+    const wbId=typeof wb==='string'?wb.trim():String((wb&&wb.bridgeId)||'').trim();
+    const wbConcepts=Array.isArray(wb&&wb.concepts)
+      ?wb.concepts.map(norm).filter(Boolean)
+      :[wb&&wb.sourceConcept,wb&&wb.targetConcept].map(norm).filter(Boolean);
+    for(const br of kbBridges){
+      if(seenBridgeId.has(br.bridgeId))continue;
+      const idHit=wbId&&br.bridgeId.toLowerCase()===wbId.toLowerCase();
+      const pairHit=wbConcepts.length>=2&&wbConcepts.includes(norm(br.sourceConcept))&&wbConcepts.includes(norm(br.targetConcept));
+      if(idHit||pairHit){
+        seenBridgeId.add(br.bridgeId);
+        matchedBridges.push(br);
+        const trig=findKbCondition(br.triggerExemplarName);
+        if(trig)addCondEntry(trig);
+        tryMatchConcept(br.sourceConcept);
+        tryMatchConcept(br.targetConcept);
+      }
+    }
+  }
+
   // Build concise focus lines so ngFocusPlan boosts unused & unlocked-leech facts in weak (Condition, P-LATE, Trap) cells
   const focusLines=[];
   for(const wc of rx.weakConditions.slice(0,8)){
@@ -1416,21 +1818,32 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
   }
   const bktStr=rx.weakBuckets.slice(0,3).join(', ');
   const trapStr=rx.weakTraps.slice(0,4).join(', ');
+  const cjmmStr=(rx.weakCjmms||[]).slice(0,3).map(x=>{
+    if(typeof x==='string')return x;
+    if(!x||!x.step)return '';
+    const p=typeof x.accuracyPct==='number'?x.accuracyPct:(typeof x.pct==='number'?x.pct:null);
+    return p!==null?`${x.step} (${p}%)`:x.step;
+  }).filter(Boolean).join(', ');
+  const bridgeStr=matchedBridges.slice(0,3).map(b=>`${b.sourceConcept} → ${b.targetConcept} (${b.triggerExemplarName})`).join('; ');
   const horizonStr=(typeof rx.daysToExam==='number'&&rx.daysToExam>=0)?` (${rx.daysToExam}d to exam)`:'';
   const focusContextText=[
     `NCLEX Pro FSRS Remediation — ${rx.scopeName}${horizonStr}.`,
     bktStr?`Prioritize weak P-LATE buckets: ${bktStr}.`:'',
+    cjmmStr?`Target weakest NCJMM cognitive step(s): ${cjmmStr}.`:'',
+    bridgeStr?`Emphasize cross-concept cascade bridge(s): ${bridgeStr}.`:'',
     trapStr?`Test recurring exam traps: ${trapStr}.`:'',
     matchedLeechFactIds.length?`Re-angle ${matchedLeechFactIds.length} lapsed leech fact(s) in fresh clinical stems rather than verbatim recall.`:'',
   ].filter(Boolean).join(' ');
 
   const hasTwinTrap=rx.weakTraps.some(t=>/twin/i.test(t))||rx.weakConditions.some(c=>(c.weakTraps||[]).some(t=>/twin/i.test(t)));
-  const suggestedCaseMixMode=hasTwinTrap&&matchedCondIds.length>=2?'differential':(matchedConcepts.length>=2&&!matchedCondIds.length?'cascade':'comorbid');
+  const suggestedCaseMixMode=matchedBridges.length>0
+    ?'cascade'
+    :(hasTwinTrap&&matchedCondIds.length>=2?'differential':(matchedConcepts.length>=2&&!matchedCondIds.length?'cascade':'comorbid'));
   const suggestedCaseTypes={
     sata:true,
     bowtie:rx.weakBuckets.includes('Treat')||rx.weakTraps.some(t=>/priority|safety|hold/i.test(t)),
     matrix:hasTwinTrap||rx.weakBuckets.includes('Analyze'),
-    trend:rx.weakBuckets.includes('Look')||rx.weakBuckets.includes('Analyze'),
+    trend:rx.weakBuckets.includes('Look')||rx.weakBuckets.includes('Analyze')||matchedBridges.length>0,
     cloze:rx.weakBuckets.includes('Patho')||rx.weakBuckets.includes('Educate'),
   };
 
@@ -1439,6 +1852,7 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
     matchedConditionIds:matchedCondIds,
     matchedConditionNames:matchedCondNames,
     matchedConcepts,
+    matchedBridges,
     matchedWeakFactIds,
     matchedLeechFactIds,
     focusOutcomesText:focusLines.join('\n'),
@@ -1448,9 +1862,11 @@ function nclexProAnalyzeWeakTagPrescription(rawInput,{aiBank=null,aiFlashcards=n
   };
 }
 async function nclexProPullWeakTagPrescription({url=NCLEX_PRO_DEFAULT_URL,passphrase='',kb=null,onStatus}={}){
-  const scrub=m=>nclexProScrubSecret(m,passphrase);
+  // v25.1: hoist session above try so derived X-Vault-Token is also scrubbed from caught error messages.
+  let session=null;
+  const scrub=m=>nclexProScrubSecret(m,passphrase,session&&session.token);
   try{
-    const session=await nclexProVaultSession(url,passphrase,onStatus);
+    session=await nclexProVaultSession(url,passphrase,onStatus);
     onStatus?.('Pulling encrypted FSRS progress & tag metadata…');
     const headers={'X-Vault-Token':session.token};
     const [progRes,aiRes,fcRes]=await Promise.all([
@@ -1458,7 +1874,11 @@ async function nclexProPullWeakTagPrescription({url=NCLEX_PRO_DEFAULT_URL,passph
       nclexProFetch(session.base+'/api/ai-bank',{headers,cache:'no-store'},session.base).catch(()=>null),
       nclexProFetch(session.base+'/api/ai-flashcards',{headers,cache:'no-store'},session.base).catch(()=>null),
     ]);
-    if(progRes.status===401){nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');}
+    if(progRes.status===401){
+      if(progRes.headers&&progRes.headers.get&&progRes.headers.get('X-Proxy-Source')==='suite-auth')throw new Error('Study Suite vault session expired. Unlock Study Suite again.');
+      nclexProClearVaultKeyCache();throw new Error('Incorrect NCLEX Pro vault passphrase.');
+    }
+    if(progRes.status===429){const ra=progRes.headers&&progRes.headers.get&&progRes.headers.get('Retry-After');throw new Error('NCLEX Pro rate-limited (HTTP 429'+(ra?' — retry after '+ra+'s':'')+').');}
     if(!progRes.ok)throw new Error('Failed to read NCLEX Pro progress ('+progRes.status+').');
     // v23.4: pass endpoint-bound v2 blobKey AAD for each vault record so cross-endpoint ciphertext swaps fail authentication.
     const progRec=await progRes.json();
@@ -1495,7 +1915,13 @@ function nclexProApplyPrescriptionToCases(rx,{unlockLeeches=true,maxConditions=6
   if(!rx)return{appliedConditions:0,appliedConcepts:0,unlockedLeeches:0};
   const condIds=(Array.isArray(rx.matchedConditionIds)?rx.matchedConditionIds:[]).slice(0,Math.max(1,maxConditions));
   const concepts=Array.isArray(rx.matchedConcepts)?rx.matchedConcepts:[];
-  if(condIds.length===1){
+  if(condIds.length===1&&Array.isArray(rx.matchedBridges)&&rx.matchedBridges.length>0&&concepts.length>=2){
+    setters.setConditionId?.(condIds[0]);
+    setters.setCaseExtraConditionIds?.(condIds);
+    setters.setCaseSelectedConcepts?.(concepts.slice(0,4));
+    setters.setCaseRunMode?.('mixed');
+    setters.setCaseMixMode?.('cascade');
+  }else if(condIds.length===1){
     setters.setConditionId?.(condIds[0]);
     setters.setCaseExtraConditionIds?.([]);
     setters.setCaseSelectedConcepts?.([]);
@@ -1526,6 +1952,22 @@ function nclexProApplyPrescriptionToCases(rx,{unlockLeeches=true,maxConditions=6
   setters.setRxUnlockedCaseIds?.(leeches);
   return{appliedConditions:condIds.length,appliedConcepts:condIds.length?0:Math.min(4,concepts.length),unlockedLeeches:leeches.length};
 }
+// v25.1: apply Weak-Tag Prescription v2 directly to 04 · Anki Generator (scoping condition filter + focus/outcomes + leech/trap targeting).
+function nclexProApplyPrescriptionToAnki(rx,{unlockLeeches=true}={},setters={}){
+  if(!rx)return{appliedConditions:0,appliedConcepts:0,unlockedLeeches:0,query:''};
+  const condNames=Array.isArray(rx.matchedConditionNames)?rx.matchedConditionNames:[];
+  const concepts=Array.isArray(rx.matchedConcepts)?rx.matchedConcepts:[];
+  const query=condNames.length?condNames.slice(0,6).join(', '):(concepts.length?concepts.slice(0,4).join(', '):'');
+  if(query)setters.setConditionFilter?.(query);
+  if(rx.weakTraps&&rx.weakTraps.length)setters.setIncludeTrapAudit?.(true);
+  const leeches=unlockLeeches&&Array.isArray(rx.matchedLeechFactIds)?rx.matchedLeechFactIds:[];
+  setters.setRxTargetFactIds?.(leeches);
+  if(rx.focusOutcomesText)setters.setOutcomes?.(rx.focusOutcomesText);
+  const leechNote=leeches.length?` Prioritize lapsed Leech fact IDs: ${leeches.slice(0,12).join(', ')}.`:'';
+  const ankiFocus=(rx.focusContextText||'')+leechNote;
+  if(ankiFocus.trim())setters.setFocusContext?.(ankiFocus.trim());
+  return{appliedConditions:condNames.length,appliedConcepts:condNames.length?0:concepts.length,unlockedLeeches:leeches.length,query};
+}
 // v24.0 (NSS-L3): NclexProWeakTagBridge and NgWorksheetPanel moved to src/ui/01b-nclex-pro-ui.jsx.
 // v22.4: Persistent per-KB Used-Fact Ledger for non-overlapping multi-wave Case Studies & NCLEX Generator continuation beyond 200.
 // Keeps NCLEX and Case Study ledgers separate by default with opt-in cross-tab exclusion, LRU-evicts beyond GEN_LEDGER_MAX_KBS,
@@ -1534,6 +1976,7 @@ const GEN_LEDGER_STORAGE_KEY='latte_gen_fact_ledger_v1';
 const GEN_LEDGER_MAX_KBS=10;
 const GEN_LEDGER_MAX_STEMS=60;
 const GEN_LEDGER_MAX_TITLES=40;
+const GEN_LEDGER_MAX_ANKI_REGISTRY=5000;
 const MAX_NCLEX_TARGET=500;
 const _genLedgerListeners=new Set();
 function genLedgerSubscribe(fn){
@@ -1601,13 +2044,28 @@ function _genLedgerNormalizeRec(raw,kbKey){
     cases:{factIds:uniqLower(c.factIds),topicIds:uniqLower(c.topicIds),titles:uniqText(c.titles,GEN_LEDGER_MAX_TITLES),caseCount:Math.max(0,Math.floor(Number(c.caseCount)||0))}
   };
 }
+function _genLedgerNormalizeAnkiRegistry(raw){
+  const out=Object.create(null);
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return out;
+  for(const [h,v] of Object.entries(raw)){
+    if(!h||h==='__proto__'||h==='constructor'||h==='prototype'||!v||typeof v!=='object')continue;
+    out[h]={
+      quarter:String(v.quarter||'').slice(0,24),
+      kbKey:String(v.kbKey||'').slice(0,64),
+      concept:String(v.concept||'').slice(0,80),
+      exportedAt:typeof v.exportedAt==='string'?v.exportedAt:'',
+    };
+  }
+  return out;
+}
 function _genLedgerReadStore(storage){
   const st=_genLedgerResolveStorage(storage);
   const byKb=Object.create(null);
-  if(!st||typeof st.getItem!=='function')return{schemaVersion:1,byKb};
+  let ankiRegistry=Object.create(null);
+  if(!st||typeof st.getItem!=='function')return{schemaVersion:1,byKb,ankiRegistry};
   try{
     const raw=st.getItem(GEN_LEDGER_STORAGE_KEY);
-    if(!raw)return{schemaVersion:1,byKb};
+    if(!raw)return{schemaVersion:1,byKb,ankiRegistry};
     const parsed=JSON.parse(raw);
     if(parsed&&typeof parsed==='object'&&parsed.byKb&&typeof parsed.byKb==='object'){
       for(const [k,v] of Object.entries(parsed.byKb)){
@@ -1615,8 +2073,11 @@ function _genLedgerReadStore(storage){
         byKb[k]=_genLedgerNormalizeRec(v,k);
       }
     }
+    if(parsed&&typeof parsed==='object'&&parsed.ankiRegistry&&typeof parsed.ankiRegistry==='object'){
+      ankiRegistry=_genLedgerNormalizeAnkiRegistry(parsed.ankiRegistry);
+    }
   }catch{}
-  return{schemaVersion:1,byKb};
+  return{schemaVersion:1,byKb,ankiRegistry};
 }
 function _genLedgerWriteStore(store,kbKey,storage,rec){
   const st=_genLedgerResolveStorage(storage);
@@ -1625,12 +2086,47 @@ function _genLedgerWriteStore(store,kbKey,storage,rec){
     entries.sort((a,b)=>(b[1].updatedAt||0)-(a[1].updatedAt||0));
     const trimmed=Object.create(null);
     for(const [k,v] of entries.slice(0,GEN_LEDGER_MAX_KBS))trimmed[k]=v;
+    const regRaw=_genLedgerNormalizeAnkiRegistry(store.ankiRegistry);
+    const regEntries=Object.entries(regRaw).sort((a,b)=>String(b[1].exportedAt||'').localeCompare(String(a[1].exportedAt||''))).slice(0,GEN_LEDGER_MAX_ANKI_REGISTRY);
+    const trimmedReg=Object.create(null);
+    for(const [h,v] of regEntries)trimmedReg[h]=v;
+    const hasReg=regEntries.length>0;
     try{
-      if(!Object.keys(trimmed).length&&typeof st.removeItem==='function')st.removeItem(GEN_LEDGER_STORAGE_KEY);
-      else st.setItem(GEN_LEDGER_STORAGE_KEY,JSON.stringify({schemaVersion:1,byKb:trimmed}));
+      if(!Object.keys(trimmed).length&&!hasReg&&typeof st.removeItem==='function')st.removeItem(GEN_LEDGER_STORAGE_KEY);
+      else st.setItem(GEN_LEDGER_STORAGE_KEY,JSON.stringify(hasReg?{schemaVersion:1,byKb:trimmed,ankiRegistry:trimmedReg}:{schemaVersion:1,byKb:trimmed}));
     }catch{}
   }
   _genLedgerNotify(kbKey,rec);
+}
+function genLedgerLoadAnkiRegistry(storage){
+  return _genLedgerReadStore(storage).ankiRegistry;
+}
+function genLedgerRecordAnkiRegistry(entries,storage){
+  const list=Array.isArray(entries)?entries:[];
+  if(!list.length)return{recorded:0};
+  const store=_genLedgerReadStore(storage);
+  let recorded=0;
+  for(const e of list){
+    if(!e||!e.hash||e.hash==='__proto__'||e.hash==='constructor'||e.hash==='prototype')continue;
+    const clean={
+      quarter:String(e.quarter||'').slice(0,24),
+      kbKey:String(e.kbKey||'').slice(0,64),
+      concept:String(e.concept||'').slice(0,80),
+      exportedAt:typeof e.exportedAt==='string'&&e.exportedAt?e.exportedAt:new Date().toISOString(),
+    };
+    const prev=Object.prototype.hasOwnProperty.call(store.ankiRegistry,e.hash)?store.ankiRegistry[e.hash]:null;
+    // v25.1: preserve earliest export provenance on collision (matching SuiteVaultClient._mergeLedgers) so re-exporting without skipping never erases the prior quarter record.
+    if(!prev){
+      recorded++;
+      store.ankiRegistry[e.hash]=clean;
+    }else if(clean.exportedAt&&(!prev.exportedAt||clean.exportedAt<prev.exportedAt)){
+      store.ankiRegistry[e.hash]={quarter:clean.quarter||prev.quarter,kbKey:clean.kbKey||prev.kbKey,concept:clean.concept||prev.concept,exportedAt:clean.exportedAt};
+    }else if((!prev.quarter&&clean.quarter)||(!prev.concept&&clean.concept)){
+      store.ankiRegistry[e.hash]={...prev,quarter:prev.quarter||clean.quarter,concept:prev.concept||clean.concept};
+    }
+  }
+  _genLedgerWriteStore(store,'',storage,null);
+  return{recorded,total:Object.keys(store.ankiRegistry).length};
 }
 function genLedgerLoad(kb,storage){
   const kbKey=genLedgerKbKey(kb);

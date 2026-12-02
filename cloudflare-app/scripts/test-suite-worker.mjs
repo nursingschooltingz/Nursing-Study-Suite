@@ -16,10 +16,11 @@ import {
   AUTH_FAIL_MAX_ATTEMPTS,
   MAX_SQLITE_CHUNK_CHARS,
   SuiteVaultCore,
+  buildSecurityHeaders,
   handleWorkerFetch,
   normalizeClientIp,
 } from '../src/worker-core.js';
-import { deriveSuiteKeysV2, encryptSuiteBlobV2, decryptSuiteBlobV2, encryptRollbackSnapshot, decryptRollbackSnapshot, validateWorkerUrl } from './set_passphrase.mjs';
+import { deriveSuiteKeysV2, encryptSuiteBlobV2, decryptSuiteBlobV2, encryptRollbackSnapshot, decryptRollbackSnapshot, validateWorkerUrl, fetchWithPropagationRetry } from './set_passphrase.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -132,7 +133,8 @@ function loadSuiteVaultClient(fetchImpl, { lsMap = new Map(), ssMap = new Map(),
   const vaultCode = fs.readFileSync(path.join(REPO_ROOT, 'src', 'core', '10-suite-vault.js'), 'utf8');
   const ctx = {
     console, Math, Date, JSON, Array, Object, Set, Map, RegExp, Number, String, Boolean, Error, Promise,
-    Uint8Array, TextEncoder, TextDecoder, CompressionStream, DecompressionStream, Response, URL,
+    Uint8Array, TextEncoder, TextDecoder, CompressionStream, DecompressionStream, Response, Headers, URL,
+    AbortController, AbortSignal, setTimeout, clearTimeout,
     crypto: webcrypto,
     btoa: s => Buffer.from(s, 'binary').toString('base64'),
     atob: s => Buffer.from(s, 'base64').toString('binary'),
@@ -480,7 +482,7 @@ await test('6. Authenticated /api/nclex-proxy/* (H2) pins upstream to NCLEX_PRO_
   }), env, upstreamFetch);
   assert.equal(badMethod.status, 405);
 
-  // Allowed PUT /api/ai-bank forwards X-Nclex-Vault-Token as X-Vault-Token with redirect:'error'
+  // Allowed PUT /api/ai-bank forwards X-Nclex-Vault-Token as X-Vault-Token with redirect:'manual' (workerd-safe)
   const okPut = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/ai-bank`, {
     method: 'PUT',
     headers: {
@@ -495,7 +497,15 @@ await test('6. Authenticated /api/nclex-proxy/* (H2) pins upstream to NCLEX_PRO_
   assert.equal(seenCalls.length, 1);
   assert.equal(seenCalls[0].url, `${NCLEX_ORIGIN}/api/ai-bank`);
   assert.equal(seenCalls[0].token, 'nclex-separate-token-abc');
-  assert.equal(seenCalls[0].redirect, 'error');
+  assert.equal(seenCalls[0].redirect, 'manual');
+
+  // Upstream 3xx redirect must fail closed with HTTP 502 (never follow or forward Location)
+  const redirectFetch = async () => new Response(null, { status: 302, headers: { Location: 'https://evil.example/steal' } });
+  const redirRes = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/meta`, {
+    headers: { 'CF-Connecting-IP': '203.0.113.10', 'X-Vault-Token': keys.authTokenB64 },
+  }), env, redirectFetch);
+  assert.equal(redirRes.status, 502);
+  assert.equal(redirRes.headers.get('Location'), null);
 });
 
 await test('7. Malformed /api/kb/%E0%A4%A returns 400 (NSS-L1), binary application/octet-stream PUT /api/kb/:id roundtrips (NSS-M4), and _putEncryptedSingleton evicts IDB on 401 & guards null 409 payload (NSS-M3)', async () => {
@@ -565,7 +575,16 @@ await test('7. Malformed /api/kb/%E0%A4%A returns 400 (NSS-L1), binary applicati
   await SuiteVaultClient.unlockWithPassphrase(pass);
 
   injectMode = '409-null';
-  const ledgerRes = await SuiteVaultClient.syncLedger({ schemaVersion: 1, byKb: {} });
+  const ledgerRes = await SuiteVaultClient.syncLedger({
+    schemaVersion: 1,
+    byKb: {
+      'kb-t7': {
+        kbKey: 'kb-t7', updatedAt: 1700000000,
+        nclex: { factIds: ['f1'], topicIds: [], stems: [], runCount: 1, questionCount: 1 },
+        cases: { factIds: [], topicIds: [], titles: [], caseCount: 0 },
+      },
+    },
+  });
   assert.equal(ledgerRes.ok, true);
   assert.equal(core.getBlob('ledger:v1').rev, 1);
 
@@ -592,6 +611,428 @@ await test('8. set_passphrase.mjs encrypted rollback snapshot (NSS-M6) roundtrip
   const tampered = JSON.parse(encText);
   tampered.payload = 'AA' + tampered.payload.slice(2);
   assert.throws(() => decryptRollbackSnapshot(JSON.stringify(tampered), pass));
+});
+
+await test('9. /api/nclex-proxy/api/ai-kb allowlist (GET/PUT allowed, DELETE 405) & SuiteVaultClient.syncLedger union-merges ankiRegistry across devices', async () => {
+  const pass = 'Spiral-Proxy-Ledger-Key!2027';
+  const authSalt = crypto.randomBytes(32);
+  const encSalt = crypto.randomBytes(32);
+  const keys = deriveSuiteKeysV2(pass, authSalt, encSalt, 200_000);
+  const { env } = makeEnv({ authHash: keys.authTokenHashHex, nclexOrigin: NCLEX_ORIGIN });
+  await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/admin/init-salts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Vault-Token': keys.authTokenB64, 'CF-Connecting-IP': '203.0.113.31' },
+    body: JSON.stringify({ authSalt: authSalt.toString('base64'), encSalt: encSalt.toString('base64'), iterations: 200_000 }),
+  }), env);
+
+  const calls = [];
+  const upstreamFetch = async (url, init) => {
+    calls.push({ url, method: init.method, token: new Headers(init.headers).get('X-Vault-Token') });
+    return new Response(JSON.stringify({ ok: true, rev: 1 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  // GET & PUT /api/nclex-proxy/api/ai-kb allowed; DELETE blocked with 405
+  const getRes = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/ai-kb`, {
+    method: 'GET',
+    headers: { 'CF-Connecting-IP': '203.0.113.31', 'X-Vault-Token': keys.authTokenB64, 'X-Nclex-Vault-Token': 'nclex-kb-tok' },
+  }), env, upstreamFetch);
+  assert.equal(getRes.status, 200);
+  const putRes = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/ai-kb`, {
+    method: 'PUT',
+    headers: { 'CF-Connecting-IP': '203.0.113.31', 'X-Vault-Token': keys.authTokenB64, 'X-Nclex-Vault-Token': 'nclex-kb-tok', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ payload: 'AAAA', expectedRev: 0 }),
+  }), env, upstreamFetch);
+  assert.equal(putRes.status, 200);
+  const delRes = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/ai-kb`, {
+    method: 'DELETE',
+    headers: { 'CF-Connecting-IP': '203.0.113.31', 'X-Vault-Token': keys.authTokenB64, 'X-Nclex-Vault-Token': 'nclex-kb-tok' },
+  }), env, upstreamFetch);
+  assert.equal(delRes.status, 405);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, `${NCLEX_ORIGIN}/api/ai-kb`);
+  assert.equal(calls[1].token, 'nclex-kb-tok');
+
+  // Two devices sync ledger:v1 with distinct ankiRegistry hashes -> union-merged without losing either device's baseline hashes!
+  const clientFetch = (p, init = {}) => {
+    const h = new Headers(init.headers || {});
+    h.set('CF-Connecting-IP', '203.0.113.31');
+    return handleWorkerFetch(new Request(`${SUITE_ORIGIN}${p}`, { ...init, headers: h }), env);
+  };
+  const devA = loadSuiteVaultClient(clientFetch);
+  const devB = loadSuiteVaultClient(clientFetch);
+  await devA.SuiteVaultClient.unlockWithPassphrase(pass);
+  await devB.SuiteVaultClient.unlockWithPassphrase(pass);
+
+  const resA = await devA.SuiteVaultClient.syncLedger({
+    schemaVersion: 1,
+    byKb: {},
+    ankiRegistry: { hash_q4_perf: { quarter: '2026-Q4', kbKey: 'kb_q4', concept: 'Perfusion', exportedAt: '2026-11-01T00:00:00Z' } },
+  });
+  assert.equal(resA.ok, true);
+
+  const resB = await devB.SuiteVaultClient.syncLedger({
+    schemaVersion: 1,
+    byKb: {},
+    ankiRegistry: { hash_q1_gas: { quarter: '2027-Q1', kbKey: 'kb_q1', concept: 'Gas Exchange', exportedAt: '2027-01-15T00:00:00Z' } },
+  });
+  assert.equal(resB.ok, true);
+  assert.ok(resB.ledger && resB.ledger.ankiRegistry, 'Merged ledger includes ankiRegistry');
+  assert.equal(resB.ledger.ankiRegistry.hash_q4_perf.quarter, '2026-Q4');
+  assert.equal(resB.ledger.ankiRegistry.hash_q1_gas.quarter, '2027-Q1');
+});
+
+await test('10. Binary pushKb wire protocol, syncLedger/syncSettings fail-closed GET + no-op boot skip + 409 remote precedence, & streaming /api/nclex-proxy/*', async () => {
+  const pass = 'Hardening-Protocol-Key!2027';
+  const authSalt = crypto.randomBytes(32);
+  const encSalt = crypto.randomBytes(32);
+  const keys = deriveSuiteKeysV2(pass, authSalt, encSalt, 200_000);
+  const { env, core } = makeEnv({ authHash: keys.authTokenHashHex, nclexOrigin: NCLEX_ORIGIN });
+  await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/admin/init-salts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Vault-Token': keys.authTokenB64, 'CF-Connecting-IP': '203.0.113.41' },
+    body: JSON.stringify({ authSalt: authSalt.toString('base64'), encSalt: encSalt.toString('base64'), iterations: 200_000 }),
+  }), env);
+
+  const seenReqs = [];
+  let faultMode = 'none';
+  const lsMap = new Map([['latte_auto_profile_v1', 'stale-local']]);
+  const clientFetch = (p, init = {}) => {
+    const h = new Headers(init.headers || {});
+    seenReqs.push({ path: p, method: init.method || 'GET', ct: h.get('Content-Type') || '', hasLabel: Boolean(h.get('X-Label-Enc')), bodyType: init.body && init.body.constructor ? init.body.constructor.name : typeof init.body });
+    if (faultMode === 'ledger-500' && p === '/api/ledger' && (!init.method || init.method === 'GET')) {
+      return Promise.resolve(new Response(JSON.stringify({ error: 'DO unavailable' }), { status: 500, headers: { 'Content-Type': 'application/json' } }));
+    }
+    if (faultMode === 'settings-429' && p === '/api/settings' && (!init.method || init.method === 'GET')) {
+      return Promise.resolve(new Response(JSON.stringify({ error: 'Rate limited' }), { status: 429, headers: { 'Content-Type': 'application/json' } }));
+    }
+    if (faultMode === 'settings-409' && p === '/api/settings' && init.method === 'PUT') {
+      faultMode = 'none';
+      const remotePayload = encryptSuiteBlobV2({
+        version: 1, updatedAt: new Date().toISOString(),
+        items: { latte_auto_profile_v1: 'remote-wins', suite_nclex_url: NCLEX_ORIGIN },
+      }, keys.encKey, 'settings:v1');
+      core.putBlob('settings:v1', { kind: 'settings', payload: remotePayload, expectedRev: 0 });
+      return Promise.resolve(new Response(JSON.stringify({ conflict: true, current: { rev: 1, payload: remotePayload } }), {
+        status: 409, headers: { 'Content-Type': 'application/json' },
+      }));
+    }
+    h.set('CF-Connecting-IP', '203.0.113.41');
+    return handleWorkerFetch(new Request(`${SUITE_ORIGIN}${p}`, { ...init, headers: h }), env);
+  };
+  const { SuiteVaultClient } = loadSuiteVaultClient(clientFetch, { lsMap });
+  await SuiteVaultClient.unlockWithPassphrase(pass);
+
+  // 10a. pushKb uses binary application/octet-stream + X-Label-Enc and roundtrips identically
+  const sampleKb = { metadata: { course: 'NUR401', exam: 'Spiral' }, conditions: [{ id: 'c1', name: 'Shock', facts: [{ id: 'f1', text: 'MAP < 65 mmHg' }] }] };
+  const pushed = await SuiteVaultClient.pushKb(sampleKb, 'nur401-spiral');
+  assert.equal(pushed.ok, true);
+  assert.equal(pushed.rev, 1);
+  const putReq = seenReqs.find(r => r.path === '/api/kb/nur401-spiral' && r.method === 'PUT');
+  assert.ok(putReq && putReq.ct === 'application/octet-stream' && putReq.hasLabel === true && putReq.bodyType === 'Uint8Array');
+  const pulled = await SuiteVaultClient.pullKb('nur401-spiral');
+  assert.deepEqual(pulled.kb, sampleKb);
+
+  // 10b. syncLedger skips empty boot PUT & unchanged re-sync PUT, and fails closed on HTTP 500 GET
+  const emptyLedgerRes = await SuiteVaultClient.syncLedger({ schemaVersion: 1, byKb: {} });
+  assert.equal(emptyLedgerRes.ok, true);
+  assert.equal(core.getBlob('ledger:v1'), null, 'Empty boot syncLedger must NOT write an empty ledger:v1 blob');
+  const seededLedger = {
+    schemaVersion: 1,
+    byKb: { 'kb-1': { kbKey: 'kb-1', updatedAt: 1700000100, nclex: { factIds: ['f1'], topicIds: [], stems: [], runCount: 1, questionCount: 2 }, cases: { factIds: [], topicIds: [], titles: [], caseCount: 0 } } },
+  };
+  const l1 = await SuiteVaultClient.syncLedger(seededLedger);
+  assert.equal(l1.rev, 1);
+  const l2 = await SuiteVaultClient.syncLedger(seededLedger);
+  assert.equal(l2.rev, 1, 'Unchanged re-sync must skip redundant PUT /api/ledger');
+  assert.equal(core.getBlob('ledger:v1').rev, 1);
+  faultMode = 'ledger-500';
+  await assert.rejects(() => SuiteVaultClient.syncLedger(seededLedger), err => err && err.status === 500);
+  faultMode = 'none';
+
+  // 10c. syncSettings fails closed on HTTP 429 GET & preserves remote precedence on syncSettings(false) 409 reMerge
+  faultMode = 'settings-429';
+  await assert.rejects(() => SuiteVaultClient.syncSettings(false), err => err && err.status === 429);
+  faultMode = 'settings-409';
+  const sRes = await SuiteVaultClient.syncSettings(false);
+  assert.equal(sRes.ok, true);
+  assert.equal(lsMap.get('latte_auto_profile_v1'), 'remote-wins', 'Read-only boot syncSettings(false) 409 reMerge must let remote win over stale local values');
+
+  // 10d. /api/nclex-proxy/* streams upstreamRes.body directly & attaches AbortSignal
+  let seenSignal = null;
+  const streamChunks = ['{"ok":true,', '"streamed":123}'];
+  const streamingUpstream = async (_url, init) => {
+    seenSignal = init.signal || null;
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const ch of streamChunks) controller.enqueue(new TextEncoder().encode(ch));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  const proxyStreamRes = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/meta`, {
+    headers: { 'CF-Connecting-IP': '203.0.113.41', 'X-Vault-Token': keys.authTokenB64 },
+  }), env, streamingUpstream);
+  assert.equal(proxyStreamRes.status, 200);
+  assert.ok(seenSignal && typeof seenSignal.aborted === 'boolean', '/api/nclex-proxy/* must attach AbortSignal.timeout');
+  assert.deepEqual(await proxyStreamRes.json(), { ok: true, streamed: 123 });
+});
+
+await test('11. /api/nclex-proxy/* X-Proxy-Source auth separation, Retry-After forwarding, 504/502 error mapping, onAuthExpired callback, & lockVault IDB store clearing', async () => {
+  const pass = 'Proxy-Hardening-Suite!2026';
+  const authSalt = crypto.randomBytes(32);
+  const encSalt = crypto.randomBytes(32);
+  const keys = deriveSuiteKeysV2(pass, authSalt, encSalt, 200_000);
+  const { env, core } = makeEnv({ authHash: keys.authTokenHashHex, nclexOrigin: NCLEX_ORIGIN });
+  core.setVaultConfig({ authSalt: authSalt.toString('base64'), encSalt: encSalt.toString('base64'), iterations: 200_000 });
+
+  // 11a. Suite-auth 401 on /api/nclex-proxy/* tags X-Proxy-Source: suite-auth
+  const badSuiteRes = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/progress`, {
+    headers: { 'CF-Connecting-IP': '203.0.113.88', 'X-Vault-Token': 'wrong-suite-token-00000000' },
+  }), env, async () => { throw new Error('upstream should not be called'); });
+  assert.equal(badSuiteRes.status, 401);
+  assert.equal(badSuiteRes.headers.get('X-Proxy-Source'), 'suite-auth');
+
+  // 11b. Upstream 401 tags X-Proxy-Source: nclex-upstream; upstream 429 forwards Retry-After; TimeoutError -> 504; network error -> 502; 302 -> 502
+  const up401 = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/progress`, {
+    headers: { 'CF-Connecting-IP': '203.0.113.89', 'X-Vault-Token': keys.authTokenB64, 'X-Nclex-Vault-Token': 'bad-nclex' },
+  }), env, async () => new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } }));
+  assert.equal(up401.status, 401);
+  assert.equal(up401.headers.get('X-Proxy-Source'), 'nclex-upstream');
+
+  const up429 = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/progress`, {
+    headers: { 'CF-Connecting-IP': '203.0.113.89', 'X-Vault-Token': keys.authTokenB64 },
+  }), env, async () => new Response(JSON.stringify({ error: 'Rate limited' }), { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '42' } }));
+  assert.equal(up429.status, 429);
+  assert.equal(up429.headers.get('Retry-After'), '42');
+  assert.equal(up429.headers.get('X-Proxy-Source'), 'nclex-upstream');
+
+  const up504 = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/progress`, {
+    headers: { 'CF-Connecting-IP': '203.0.113.89', 'X-Vault-Token': keys.authTokenB64 },
+  }), env, async () => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }); });
+  assert.equal(up504.status, 504);
+  assert.equal(up504.headers.get('X-Proxy-Source'), 'nclex-upstream');
+
+  const up502 = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/progress`, {
+    headers: { 'CF-Connecting-IP': '203.0.113.89', 'X-Vault-Token': keys.authTokenB64 },
+  }), env, async () => { throw new TypeError('fetch failed'); });
+  assert.equal(up502.status, 502);
+  assert.equal(up502.headers.get('X-Proxy-Source'), 'nclex-upstream');
+
+  const up302 = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/nclex-proxy/api/progress`, {
+    headers: { 'CF-Connecting-IP': '203.0.113.89', 'X-Vault-Token': keys.authTokenB64 },
+  }), env, async () => new Response(null, { status: 302, headers: { Location: 'https://evil.example/' } }));
+  assert.equal(up302.status, 502);
+
+  // 11c. SuiteVaultClient.nclexProxyFetch: nclex-upstream 401 leaves Suite unlocked; suite-auth 401 evicts IDB & invokes onAuthExpired
+  let proxyMode = 'nclex-401';
+  const clientFetch = (url, init = {}) => {
+    const p = typeof url === 'string' ? url : url.url;
+    const h = new Headers(init.headers || {});
+    h.set('CF-Connecting-IP', '203.0.113.90');
+    if (p === '/api/nclex-proxy/api/progress') {
+      if (proxyMode === 'nclex-401') {
+        return handleWorkerFetch(new Request(`${SUITE_ORIGIN}${p}`, { ...init, headers: h }), env,
+          async () => new Response(JSON.stringify({ error: 'NCLEX pass wrong' }), { status: 401, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (proxyMode === 'suite-401') {
+        h.set('X-Vault-Token', 'rotated-away-token-000000');
+        return handleWorkerFetch(new Request(`${SUITE_ORIGIN}${p}`, { ...init, headers: h }), env,
+          async () => new Response('{}', { status: 200 }));
+      }
+    }
+    return handleWorkerFetch(new Request(`${SUITE_ORIGIN}${p}`, { ...init, headers: h }), env);
+  };
+  const { SuiteVaultClient } = loadSuiteVaultClient(clientFetch);
+  let authExpiredEvents = 0;
+  SuiteVaultClient.onAuthExpired(() => { authExpiredEvents++; });
+  await SuiteVaultClient.unlockWithPassphrase(pass);
+
+  const nclexRes = await SuiteVaultClient.nclexProxyFetch('/api/progress', { headers: { 'X-Vault-Token': 'wrong-nclex-pass' } });
+  assert.equal(nclexRes.status, 401);
+  assert.equal(SuiteVaultClient.isUnlocked(), true, 'nclex-upstream 401 must NOT lock Study Suite vault');
+  assert.equal(authExpiredEvents, 0);
+
+  proxyMode = 'suite-401';
+  await assert.rejects(
+    () => SuiteVaultClient.nclexProxyFetch('/api/progress', { headers: { 'X-Vault-Token': 'any' } }),
+    err => err && err.status === 401 && err.proxySource === 'suite-auth'
+  );
+  assert.equal(SuiteVaultClient.isUnlocked(), false, 'suite-auth 401 must lock Study Suite vault');
+  assert.equal(authExpiredEvents, 1, 'suite-auth 401 must notify onAuthExpired listeners');
+});
+
+await test('12. Non-plain-object JSON 400, trimmed X-Expected-Rev regex, X-Conflict-Mode: meta 409, _headers/run_worker_first/sw.js, & set_passphrase retry', async () => {
+  const pass = 'Edge-Case-Suite!2026';
+  const authSalt = crypto.randomBytes(32);
+  const encSalt = crypto.randomBytes(32);
+  const keys = deriveSuiteKeysV2(pass, authSalt, encSalt, 200_000);
+  const { env, core } = makeEnv({ authHash: keys.authTokenHashHex, nclexOrigin: NCLEX_ORIGIN });
+  core.setVaultConfig({ authSalt: authSalt.toString('base64'), encSalt: encSalt.toString('base64'), iterations: 200_000 });
+  const authH = { 'CF-Connecting-IP': '203.0.113.91', 'X-Vault-Token': keys.authTokenB64, 'Content-Type': 'application/json' };
+
+  // 12a. Non-plain-object JSON bodies (null, [], "str") rejected with 400 across all JSON endpoints
+  for (const badJson of ['null', '[]', '"hello"', '123']) {
+    const rInit = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/admin/init-salts`, { method: 'POST', headers: authH, body: badJson }), env);
+    assert.equal(rInit.status, 400, `/api/admin/init-salts must reject ${badJson} with 400`);
+    const rKb = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/kb/test-kb`, { method: 'PUT', headers: authH, body: badJson }), env);
+    assert.equal(rKb.status, 400, `/api/kb/:id PUT must reject ${badJson} with 400`);
+    const rLed = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/ledger`, { method: 'PUT', headers: authH, body: badJson }), env);
+    assert.equal(rLed.status, 400, `/api/ledger PUT must reject ${badJson} with 400`);
+    const rSet = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/settings`, { method: 'PUT', headers: authH, body: badJson }), env);
+    assert.equal(rSet.status, 400, `/api/settings PUT must reject ${badJson} with 400`);
+  }
+
+  // 12b. Trimmed X-Expected-Rev regex validation on binary PUT /api/kb/:id & X-Conflict-Mode: meta 409
+  const rawCipher = crypto.randomBytes(48);
+  for (const badRev of ['1.5', '-1', 'NaN', '0a', '']) {
+    const rBad = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/kb/bin-kb`, {
+      method: 'PUT',
+      headers: { 'CF-Connecting-IP': '203.0.113.91', 'X-Vault-Token': keys.authTokenB64, 'Content-Type': 'application/octet-stream', 'X-Expected-Rev': badRev },
+      body: rawCipher,
+    }), env);
+    assert.equal(rBad.status, 400, `Invalid X-Expected-Rev "${badRev}" must return 400`);
+  }
+  const rOk = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/kb/bin-kb`, {
+    method: 'PUT',
+    headers: { 'CF-Connecting-IP': '203.0.113.91', 'X-Vault-Token': keys.authTokenB64, 'Content-Type': 'application/octet-stream', 'X-Expected-Rev': ' 0 ' },
+    body: rawCipher,
+  }), env);
+  assert.equal(rOk.status, 200, 'Trimmed valid integer X-Expected-Rev " 0 " must succeed');
+
+  const rMeta409 = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/kb/bin-kb`, {
+    method: 'PUT',
+    headers: { 'CF-Connecting-IP': '203.0.113.91', 'X-Vault-Token': keys.authTokenB64, 'Content-Type': 'application/octet-stream', 'X-Expected-Rev': '0', 'X-Conflict-Mode': 'meta' },
+    body: rawCipher,
+  }), env);
+  assert.equal(rMeta409.status, 409);
+  const meta409Body = await rMeta409.json();
+  assert.equal(meta409Body.conflict, true);
+  assert.equal(meta409Body.current.rev, 1);
+  assert.equal(meta409Body.current.payload, undefined, 'X-Conflict-Mode: meta must omit heavy payload on 409');
+
+  // 12c. public/_headers, wrangler.jsonc run_worker_first, sw.js offline fallback, & set_passphrase propagation retry
+  const headersTxt = fs.readFileSync(path.join(APP_ROOT, 'public', '_headers'), 'utf8');
+  assert.ok(headersTxt.includes(buildSecurityHeaders()['Content-Security-Policy']), 'public/_headers must include Worker CSP');
+  assert.ok(headersTxt.includes('Cache-Control: public, max-age=31536000, immutable'));
+  const wranglerCfg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'wrangler.jsonc'), 'utf8'));
+  assert.deepEqual(wranglerCfg.assets.run_worker_first, ['/api/*', '/robots.txt']);
+  const swTxt = fs.readFileSync(path.join(APP_ROOT, 'public', 'sw.js'), 'utf8');
+  assert.ok(swTxt.includes('.catch(() => offlineFallbackResponse())'), 'sw.js must catch offline fetch errors on /assets/*');
+
+  let attempts = 0;
+  const seq = [
+    new Response('401', { status: 401 }),
+    new Response('429', { status: 429, headers: { 'Retry-After': '0' } }),
+    new Response('503', { status: 503 }),
+    new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+  ];
+  const retried = await fetchWithPropagationRetry(`${SUITE_ORIGIN}/api/kbs`, {}, {
+    fetchImpl: async () => seq[attempts++],
+    sleepImpl: async () => {},
+    maxAttempts: 5,
+  });
+  assert.equal(retried.status, 200);
+  assert.equal(attempts, 4, 'set_passphrase fetchWithPropagationRetry must retry 401/429/503 until 200');
+});
+
+await test('13. Strict forceReset === true (reject "false"), safe-int expectedRev, & SW cleanRedirectedResponse VM check', async () => {
+  const pass = 'Strict-Force-Reset!2026';
+  const authSalt = crypto.randomBytes(32);
+  const encSalt = crypto.randomBytes(32);
+  const keys = deriveSuiteKeysV2(pass, authSalt, encSalt, 200_000);
+  const { env, core } = makeEnv({ authHash: keys.authTokenHashHex, nclexOrigin: NCLEX_ORIGIN });
+  core.setVaultConfig({ authSalt: authSalt.toString('base64'), encSalt: encSalt.toString('base64'), iterations: 200_000 });
+  const authH = { 'CF-Connecting-IP': '203.0.113.92', 'X-Vault-Token': keys.authTokenB64, 'Content-Type': 'application/json' };
+  const validPayload = crypto.randomBytes(48).toString('base64');
+
+  // String "false" for forceReset must NOT bypass expectedRev on /api/kb/:id, /api/ledger, or /api/settings
+  for (const ep of ['/api/kb/strict-kb', '/api/ledger', '/api/settings']) {
+    const r = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}${ep}`, {
+      method: 'PUT',
+      headers: authH,
+      body: JSON.stringify({ payload: validPayload, forceReset: 'false' }),
+    }), env);
+    assert.equal(r.status, 400, `${ep} must reject forceReset:"false" without expectedRev (400)`);
+  }
+
+  // Non-safe integer X-Expected-Rev must be rejected with 400
+  const rUnsafe = await handleWorkerFetch(new Request(`${SUITE_ORIGIN}/api/kb/unsafe-rev`, {
+    method: 'PUT',
+    headers: { 'CF-Connecting-IP': '203.0.113.92', 'X-Vault-Token': keys.authTokenB64, 'Content-Type': 'application/octet-stream', 'X-Expected-Rev': '99999999999999999999' },
+    body: crypto.randomBytes(48),
+  }), env);
+  assert.equal(rUnsafe.status, 400, 'Unsafe integer X-Expected-Rev must return 400');
+
+  // Behavioral VM check on built public/sw.js: precaches '/' and strips redirected:true responses
+  const swSrc = fs.readFileSync(path.join(APP_ROOT, 'public', 'sw.js'), 'utf8');
+  assert.ok(swSrc.includes("  '/',"), 'Suite sw.js SHELL_ASSETS must precache / instead of /index.html');
+  assert.ok(swSrc.includes('function cleanRedirectedResponse('), 'Suite sw.js must define cleanRedirectedResponse');
+  const cacheMatch = swSrc.match(/const CACHE = '(suite-pwa-[a-f0-9]{8})';/);
+  assert.ok(cacheMatch, 'Suite sw.js must contain hashed cache name');
+  const swCacheName = cacheMatch[1];
+  const cacheMap = new Map();
+  const listeners = new Map();
+  let online = true;
+  const swCtx = {
+    self: null,
+    location: { origin: SUITE_ORIGIN },
+    URL, Request, Response, Headers,
+    skipWaiting: async () => {},
+    clients: { claim: async () => {} },
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+    caches: {
+      async open(name) {
+        if (!cacheMap.has(name)) cacheMap.set(name, new Map());
+        const store = cacheMap.get(name);
+        return {
+          async addAll(urls) {
+            for (const u of urls) {
+              const r = new Response(`precached:${u}`, { status: 200 });
+              Object.defineProperty(r, 'redirected', { value: true });
+              store.set(`${SUITE_ORIGIN}${u}`, r);
+            }
+          },
+          async put(req, res) { store.set(typeof req === 'string' ? req : req.url, res); },
+          async match(req) { return store.get(typeof req === 'string' ? req : req.url); },
+        };
+      },
+      async keys() { return [...cacheMap.keys()]; },
+      async delete(k) { return cacheMap.delete(k); },
+      async match() { return null; },
+    },
+    fetch: async () => {
+      if (!online) throw new Error('offline');
+      const r = new Response('<!doctype html><title>Suite</title>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      Object.defineProperty(r, 'type', { value: 'basic' });
+      Object.defineProperty(r, 'redirected', { value: true });
+      return r;
+    },
+  };
+  swCtx.self = swCtx;
+  vm.createContext(swCtx);
+  vm.runInContext(swSrc, swCtx, { filename: 'public/sw.js' });
+
+  let wp = null;
+  listeners.get('install')({ waitUntil: p => { wp = p; } });
+  await wp;
+
+  online = false;
+  let resp = null;
+  const navReq = new Request(`${SUITE_ORIGIN}/`);
+  Object.defineProperty(navReq, 'mode', { value: 'navigate' });
+  listeners.get('fetch')({ request: navReq, respondWith: p => { resp = p; } });
+  const offRes = await resp;
+  assert.equal(offRes.status, 200);
+  assert.equal(offRes.redirected, false, 'Offline Suite SW navigate must strip redirected===true');
+
+  online = true;
+  resp = null;
+  listeners.get('fetch')({ request: new Request(`${SUITE_ORIGIN}/index.html`), respondWith: p => { resp = p; } });
+  const onRes = await resp;
+  assert.equal(onRes.status, 200);
+  assert.equal(onRes.redirected, false, 'Online Suite SW response must strip redirected===true');
+  assert.equal(cacheMap.get(swCacheName).get(`${SUITE_ORIGIN}/`).redirected, false, 'Cached Suite SW response must strip redirected===true');
 });
 
 console.log(`\n════════════════════════════\nStudy Suite Worker Tests: ${passed} passed · ${failed} failed`);

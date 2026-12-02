@@ -770,14 +770,15 @@ function nclexRunSplitWithEnv({addLog,qRanges,aRanges,nclexCallGemini,batchSize,
         // v24.0: run AI pairing windows with bounded 2-lane concurrency (no hardcoded 500ms sleep) and merge in deterministic window order with hoisted unnumSeq so unnumbered questions across windows never collide.
         const winIdxs=Array.from({length:W},(_,idx)=>idx);
         let pairHalted=false;
-        const winParts=await itemRunPool(winIdxs,2,async(w)=>{
+        const winParts=await itemRunPool(winIdxs,2,async(w,_idx,poolSig)=>{
+          const laneSig=poolSig||signal;
           if(pairHalted)return null;
-          if(signal.aborted){pairHalted=true;throw new DOMException('Aborted','AbortError');}
+          if(laneSig.aborted){pairHalted=true;throw new DOMException('Aborted','AbortError');}
           const qs=grab(qText,qStep,w),as=grab(aText,aStep,w);
           if(!qs.trim()&&!as.trim())return null;
           if(W>1)addLog('  pairing window '+(w+1)+'/'+W+'...');
           // v19.0: isolate per-window non-halting errors so one malformed pairing window does not discard all other windows.
-          try{return await nclexCallGemini(NCLEX_AI_PAIR_PROMPT+qs+'\n\nANSWERS SECTION:\n'+as,signal);}
+          try{return await nclexCallGemini(NCLEX_AI_PAIR_PROMPT+qs+'\n\nANSWERS SECTION:\n'+as,laneSig);}
           catch(we){if(geminiHaltsBatch(we)){pairHalted=true;throw we;}track.notes.push('AI pairing window '+(w+1)+' failed: '+we.message);addLog(`  ⚠ AI pairing window ${w+1} failed: ${we.message}`);return null;}
         },signal);
         let unnumSeq=0;
@@ -818,13 +819,14 @@ function nclexRunSplitWithEnv({addLog,qRanges,aRanges,nclexCallGemini,batchSize,
     let doneCount=0,poolErr=null,batchHalted=false;
     const batchOutcomes=new Array(batches.length).fill(null);
     try{
-      await itemRunPool(batches,2,async(batch,i)=>{
+      await itemRunPool(batches,2,async(batch,i,poolSig)=>{
+        const laneSig=poolSig||signal;
         if(batchHalted)return;
-        if(signal.aborted){batchHalted=true;throw new DOMException('Aborted','AbortError');}
+        if(laneSig.aborted){batchHalted=true;throw new DOMException('Aborted','AbortError');}
         addLog(`  Batch ${i+1}/${batches.length} (Q#${batch[0].number}–#${batch[batch.length-1].number})...`);
         try{
           track.attempted++;
-          const result=await nclexCallGemini(NCLEX_SPLIT_PROMPT+nclexPairsToText(batch),signal);
+          const result=await nclexCallGemini(NCLEX_SPLIT_PROMPT+nclexPairsToText(batch),laneSig);
           if(!Array.isArray(result))throw new Error('Model returned JSON that is not a list of questions (batch skipped)'); // v18.0 (review L23): as in inline mode
           track.succeeded++;
           batchOutcomes[i]={ok:true,batch,result};
@@ -1197,15 +1199,15 @@ Each KBFACT row is source-grounded with a stable fact ID, P-LATE bucket, tier, s
             owned_log('  Auditing '+eligible.length+' MCQ item(s) · '+aModel+' [Thinking: '+aLevel+']'+(naCount?' · '+naCount+' N/A (rubric is MCQ-only)':''),'warn');
             let adone=0,quotaFails=0;
             try{
-            await itemRunPool(eligible,AUDIT_POOL_WIDTH,async(g)=>{
+            await itemRunPool(eligible,AUDIT_POOL_WIDTH,async(g,_idx,poolSig)=>{
               const k=keyItems.get(g.num);
               const q={type:'MCQ',stem:g.item.stem,options:g.item.options,
-                correctAnswers:[(String(k&&k.answer||'').match(/\b([A-Z])\b/)||[])[1]||''].filter(Boolean)};
+                correctAnswers:(typeof ngAnswerLabels==='function'?ngAnswerLabels(k&&k.answer):[(String(k&&k.answer||'').match(/\b([A-Z])\b/)||[])[1]||''].filter(Boolean)).slice(0,1)};
               let v;
               try{
                 const _aPrompt=itemBuildAuditPrompt(itemAuditPayload('',q));
                 const _aSplit=typeof itemSplitAuditPrompt==='function'?itemSplitAuditPrompt(_aPrompt):{systemInstruction:undefined,userPrompt:_aPrompt};
-                const out=await ownedCallGemini(cfg.apiKey,aModel,[{text:_aSplit.userPrompt}],{thinkingLevel:aLevel,signal:ctl.signal,retries:AUDIT_RETRIES,stream:true,...(_aSplit.systemInstruction?{systemInstruction:_aSplit.systemInstruction}:{})});
+                const out=await ownedCallGemini(cfg.apiKey,aModel,[{text:_aSplit.userPrompt}],{thinkingLevel:aLevel,signal:poolSig||ctl.signal,retries:AUDIT_RETRIES,stream:true,generationConfig:{maxOutputTokens:16384,responseMimeType:'application/json',...(typeof ITEM_AUDIT_JSON_SCHEMA==='object'?{responseJsonSchema:ITEM_AUDIT_JSON_SCHEMA}:{})},...(_aSplit.systemInstruction?{systemInstruction:_aSplit.systemInstruction}:{})});
                 v=itemParseAuditVerdict(out);
               }catch(e){
                 if(e.name==='AbortError')throw e;
@@ -1245,12 +1247,12 @@ Each KBFACT row is source-grounded with a stable fact ID, P-LATE bucket, tier, s
               let repairQuotaFails=0;
               // v24.0: add 2-strike quota circuit breaker & geminiHaltsBatch halt in NCLEX repair pool matching CaseStudyGenerator.
               try{
-              await itemRunPool(repairable,AUDIT_POOL_WIDTH,async(r)=>{
+              await itemRunPool(repairable,AUDIT_POOL_WIDTH,async(r,_idx,poolSig)=>{
                 try{
                   const k=keyItems.get(r.num);
                   const keyRaw=k?k.raw:'';
                   // v22.6: enable SSE streaming keep-alives on NCLEX item repair so long high-thinking repairs cannot hit non-streaming proxy timeouts.
-                  const out=await ownedCallGemini(cfg.apiKey,gModel,[{text:ngBuildRepairPrompt({item:r.item,criterion:r.criterion,keyBlock:keyRaw})}],{thinkingLevel:gLevel,signal:ctl.signal,retries:1,stream:true,generationConfig:{responseMimeType:'application/json',...(typeof NG_REPAIR_JSON_SCHEMA==='object'?{responseJsonSchema:NG_REPAIR_JSON_SCHEMA}:{})}});
+                  const out=await ownedCallGemini(cfg.apiKey,gModel,[{text:ngBuildRepairPrompt({item:r.item,criterion:r.criterion,keyBlock:keyRaw})}],{thinkingLevel:gLevel,signal:poolSig||ctl.signal,retries:1,stream:true,generationConfig:{responseMimeType:'application/json',...(typeof NG_REPAIR_JSON_SCHEMA==='object'?{responseJsonSchema:NG_REPAIR_JSON_SCHEMA}:{})}});
                   const fixed=extractJSON(out);
                   const repairShape=ngRepairShapeIssues(fixed);if(repairShape.length)throw new Error(repairShape.map(i=>i.msg).join('; '));
                   if(fixed.options.map(o=>o.label).join('|')!==r.item.options.map(o=>o.label).join('|'))throw new Error('repair changed the original option labels');
@@ -1419,22 +1421,23 @@ function gizmoRunAiConvertWithEnv({canRun,preparedInput,aiBatchSize,abortRef,set
       const chunkResults=new Array(totalChunks).fill(null);
       let doneChunks=0,haltedErr=null,haltedChunkIdx=-1;
       try{
-        await itemRunPool(slices,2,async(slice,ci)=>{
+        await itemRunPool(slices,2,async(slice,ci,poolSig)=>{
+          const laneSig=poolSig||ac.signal;
           if(haltedErr)return;
-          if(ac.signal.aborted)throw new DOMException('Aborted','AbortError');
+          if(laneSig.aborted)throw new DOMException('Aborted','AbortError');
           logLine('Chunk '+(ci+1)+'/'+totalChunks+' — cards '+slice[0].index+'–'+slice[slice.length-1].index+'...');
           const payload=JSON.stringify(slice.map(c=>({index:c.index,rawFront:c.rawFront,rawBack:c.rawBack})));
           try{
             // v21.6: hoist static GIZMO_CONVERT_PROMPT into systemInstruction for Gemini implicit prefix caching, stream SSE keep-alives, and enforce JSON Schema.
             const respText=await callGemini(cfg.apiKey,model,[{text:'INPUT_CARDS:\n'+payload}],{
               thinkingLevel:toolLevel,
-              signal:ac.signal,
+              signal:laneSig,
               retries:3,
               stream:true,
               systemInstruction,
-              generationConfig:{responseMimeType:'application/json',responseJsonSchema}
+              generationConfig:{responseMimeType:'application/json',responseJsonSchema,maxOutputTokens:32768}
             });
-            if(ac.signal.aborted)throw new DOMException('Aborted','AbortError');
+            if(laneSig.aborted)throw new DOMException('Aborted','AbortError');
             const parsed=extractJSON(respText);
             const reconciled=gizmoReconcileChunk(slice,parsed);
             chunkResults[ci]={cards:reconciled.cards,warnings:reconciled.warnings};
@@ -2216,9 +2219,7 @@ async function caseRunBatchWithEnv({cfg,batchPlan,waveConfig=null,initialPriorTi
           const ovr={condition:waveCond,facts:waveFacts,sufficiency:waveSuff,priorTitles:liveTitles.slice(-20),priorUsedIds:new Set(liveEx),waveIndex:w+1,keepLogs:true,packetId:'pkt-'+Date.now().toString(36)+'-w'+w+'-'+uid().slice(0,4),completed:false,halted:'',citedFactIds:[],citedTopicKeys:[],errCount:0,caseTitle:''};
           batchOverrideRef.current=ovr;
           try{await run();}finally{batchOverrideRef.current=null;}
-          let consecutiveStructFails=0;
           if(ovr.completed){
-            consecutiveStructFails=0;
             completedCount++;
             if(ovr.caseTitle)liveTitles.push(ovr.caseTitle);
             if(ovr.errCount===0&&Array.isArray(ovr.citedFactIds)&&ovr.citedFactIds.length){

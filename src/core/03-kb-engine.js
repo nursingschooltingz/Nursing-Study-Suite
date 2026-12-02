@@ -338,6 +338,26 @@ const KB_CONCEPT_CURRICULUM_RULES=`CONCEPT-BASED CURRICULUM RULES (P-LATE):
 4. Flag Priority Differentiators & Taxonomic Sets ("conceptScope": "differentiator"): Under "Patho", "Look", "Analyze", and "Treat", when the source identifies (a) a hallmark life-threatening complication, critical exam/lab differentiator, or first/priority bedside action distinguishing sibling exemplars, OR (b) a high-yield parallel classification set tested by contrast (e.g., Types I–IV hypersensitivity, IgG/IgA/IgM/IgE/IgD classes, innate vs. active/passive immunity, COX-1 vs. COX-2, A-delta vs. C pain fibers, Stage 1–4/unstageable/DTPI pressure injuries), set "conceptScope": "differentiator" (instead of "delta"). Never invent a priority ranking or contrast that the source does not support.`;
 const KB_CONCEPT_ROLES=['concept','exemplar'];
 const KB_CONCEPT_SCOPES=['shared','delta','differentiator'];
+// v25.1: additive multi-quarter spiral metadata constants & normalizers (omitted on plain KBs).
+const KB_ACUITY_TIERS=['Foundations','Med-Surg','Lifespan-Specialty','Complex-Critical'];
+function kbNormalizeQuarter(raw){
+  const s=String(raw||'').trim().toUpperCase().replace(/\s+/g,'');
+  if(!s)return'';
+  const m=s.match(/^(\d{4})[-_]?Q([1-4])$/);
+  return m?(m[1]+'-Q'+m[2]):s.slice(0,24);
+}
+function kbNormalizeAcuityTier(raw){
+  const s=String(raw||'').trim().toLowerCase().replace(/[_\s]+/g,'-');
+  if(!s)return'';
+  if(s==='foundations'||s==='fundamental'||s==='fundamentals')return'Foundations';
+  if(s==='med-surg'||s==='medsurg'||s==='adult'||s==='adult-health')return'Med-Surg';
+  if(s==='lifespan-specialty'||s==='lifespan'||s==='specialty'||s==='maternal'||s==='peds'||s==='psych')return'Lifespan-Specialty';
+  if(s==='complex-critical'||s==='complex'||s==='critical'||s==='critical-care'||s==='icu')return'Complex-Critical';
+  return'';
+}
+function kbNormalizeExamBlock(raw){
+  return String(raw||'').replace(/\s+/g,' ').trim().slice(0,48);
+}
 function kbParseConceptNames(raw){
   return [...new Set(String(raw||'').split(/[\n,;]+/).map(s=>s.replace(/^(?:[-*\u2022]+|\(?\d+[.)])\s*/,'').replace(/\s+/g,' ').trim()).filter(Boolean))];
 }
@@ -1376,7 +1396,11 @@ function mergeLatteParts(parts,course='',exam='',numberedPoints=null,conceptOpts
   // v21.0: omit metadata.plateBridge whenever no clinicalLayer:'bridge' or plateSlot metadata exists so plain RN KBs keep exact legacy keys.
   const hasAnyTrapMeta=orderedConditions.some(c=>(Array.isArray(c.contrastPartners)&&c.contrastPartners.length)||(c.facts||[]).some(f=>f&&(f.trapRole||f.contrastWith)))||[medsOut,diagsOut,toolsOut].some(arr=>arr.some(e=>e&&((Array.isArray(e.contrastPartners)&&e.contrastPartners.length)||(Array.isArray(e.facts)&&e.facts.some(f=>f&&(f.trapRole||f.contrastWith))))));
   const hasAnyPlateBridge=orderedConditions.some(c=>(c.facts||[]).some(f=>f&&(f.clinicalLayer==='bridge'||f.plateSlot)))||[medsOut,diagsOut,toolsOut].some(arr=>arr.some(e=>e&&(e.clinicalLayer==='bridge'||(Array.isArray(e.facts)&&e.facts.some(f=>f&&(f.clinicalLayer==='bridge'||f.plateSlot))))));
-  const out={metadata:{course,exam,createdAt:new Date().toISOString(),schemaVersion:'1.2',...(explicitConcepts.length?{concepts:explicitConcepts}:{}),...(conceptAutoFlag?{conceptAuto:true}:{}),...(hasAnyTrapMeta?{examTraps:true}:{}),...(hasAnyPlateBridge?{plateBridge:true}:{})},...(cleanPoints.length?{numberedPoints:cleanPoints}:{}),sources:parts.map(p=>p.source).filter(Boolean),conditions:orderedConditions,medications:medsOut,diagnostics:diagsOut,scoringTools:toolsOut,formulas:parts.flatMap(p=>p.formulas||[]),contradictions:parts.flatMap(p=>p.contradictions||[])};
+  // v25.1: additive multi-quarter spiral metadata (omitted when blank so plain KBs emit zero extra keys).
+  const metaQuarter=kbNormalizeQuarter(conceptOpts&&conceptOpts.quarter);
+  const metaAcuity=kbNormalizeAcuityTier(conceptOpts&&conceptOpts.acuityTier);
+  const metaExamBlock=kbNormalizeExamBlock(conceptOpts&&conceptOpts.examBlock);
+  const out={metadata:{course,exam,createdAt:new Date().toISOString(),schemaVersion:'1.2',...(metaQuarter?{quarter:metaQuarter}:{}),...(metaAcuity?{acuityTier:metaAcuity}:{}),...(metaExamBlock?{examBlock:metaExamBlock}:{}),...(explicitConcepts.length?{concepts:explicitConcepts}:{}),...(conceptAutoFlag?{conceptAuto:true}:{}),...(hasAnyTrapMeta?{examTraps:true}:{}),...(hasAnyPlateBridge?{plateBridge:true}:{})},...(cleanPoints.length?{numberedPoints:cleanPoints}:{}),sources:parts.map(p=>p.source).filter(Boolean),conditions:orderedConditions,medications:medsOut,diagnostics:diagsOut,scoringTools:toolsOut,formulas:parts.flatMap(p=>p.formulas||[]),contradictions:parts.flatMap(p=>p.contradictions||[])};
   const {kb:normKb,report}=normalizeKbEntities(out);
   const merged=kbDedupEntities(normKb);
   Object.defineProperty(merged,'dropped',{value:dropped}); // not saved: diagnostics for this build only
@@ -1490,6 +1514,8 @@ function kbNormalizeImported(raw,{restore=false}={}){
       if(c.concept!=null)str(c.concept,cp+'.concept');
       if(c.relatedConcepts!=null&&(!Array.isArray(c.relatedConcepts)||c.relatedConcepts.some(x=>typeof x!=='string')))throw new Error('Saved Knowledge Base '+cp+'.relatedConcepts must be a text array. Existing saved data was preserved.');
       if(c.contrastPartners!=null&&(!Array.isArray(c.contrastPartners)||c.contrastPartners.some(x=>typeof x!=='string')))throw new Error('Saved Knowledge Base '+cp+'.contrastPartners must be a text array. Existing saved data was preserved.');
+      if(c.inheritedFromKbKey!=null)str(c.inheritedFromKbKey,cp+'.inheritedFromKbKey');
+      if(c.inheritedQuarter!=null)str(c.inheritedQuarter,cp+'.inheritedQuarter');
     }else{
       if(c.entryRole!=null){
         const er=_kbStr(c.entryRole).trim().toLowerCase();
@@ -1508,6 +1534,8 @@ function kbNormalizeImported(raw,{restore=false}={}){
         if(!Array.isArray(c.contrastPartners)&&typeof c.contrastPartners!=='string')warnings.push(cp+': non-array contrastPartners was ignored');
         else{const pts=kbSanitizeContrastPartners(bounded(Array.isArray(c.contrastPartners)?c.contrastPartners:kbParseConceptNames(c.contrastPartners),50,cp+'.contrastPartners'),name,cleanAliases);if(pts.length)conceptCond.contrastPartners=pts;}
       }
+      if(c.inheritedFromKbKey!=null){const ik=_kbStr(c.inheritedFromKbKey).trim().slice(0,64);if(ik)conceptCond.inheritedFromKbKey=ik;}
+      if(c.inheritedQuarter!=null){const iq=kbNormalizeQuarter(c.inheritedQuarter);if(iq)conceptCond.inheritedQuarter=iq;}
     }
     // v19.0: fall back to 'condition' when kbSlug(name) is empty (e.g. non-ASCII condition name) so restore never sees id:"".
     conditions.push({...(restore?c:{}),id:cid||kbSlug(name)||'condition',name,aliases:cleanAliases,...conceptCond,facts});
@@ -1532,6 +1560,16 @@ function kbNormalizeImported(raw,{restore=false}={}){
   if(restore&&meta.conceptAuto!=null&&typeof meta.conceptAuto!=='boolean')throw new Error('Saved Knowledge Base metadata.conceptAuto must be a boolean. Existing saved data was preserved.');
   if(restore&&meta.examTraps!=null&&typeof meta.examTraps!=='boolean')throw new Error('Saved Knowledge Base metadata.examTraps must be a boolean. Existing saved data was preserved.');
   if(restore&&meta.plateBridge!=null&&typeof meta.plateBridge!=='boolean')throw new Error('Saved Knowledge Base metadata.plateBridge must be a boolean. Existing saved data was preserved.');
+  if(restore&&meta.quarter!=null)str(meta.quarter,'metadata.quarter');
+  if(restore&&meta.acuityTier!=null&&(typeof meta.acuityTier!=='string'||!KB_ACUITY_TIERS.includes(meta.acuityTier)))throw new Error('Saved Knowledge Base metadata.acuityTier is invalid. Existing saved data was preserved.');
+  if(restore&&meta.examBlock!=null)str(meta.examBlock,'metadata.examBlock');
+  const importedQuarter=!restore&&meta.quarter!=null?kbNormalizeQuarter(meta.quarter):'';
+  let importedAcuity='';
+  if(!restore&&meta.acuityTier!=null&&String(meta.acuityTier).trim()){
+    importedAcuity=kbNormalizeAcuityTier(meta.acuityTier);
+    if(!importedAcuity)warnings.push('metadata.acuityTier: unknown acuityTier "'+_kbStr(meta.acuityTier).slice(0,40)+'" was ignored');
+  }
+  const importedExamBlock=!restore&&meta.examBlock!=null?kbNormalizeExamBlock(meta.examBlock):'';
   const importedConcepts=!restore?(Array.isArray(meta.concepts)?bounded(meta.concepts,100,'metadata.concepts').map((x,xi)=>str(x,'metadata.concepts['+xi+']').replace(/\s+/g,' ').trim()).filter(Boolean):typeof meta.concepts==='string'?kbParseConceptNames(meta.concepts):[]):[];
   const importedConceptAuto=!restore&&Boolean(meta.conceptAuto);
   const arr=k=>{if((restore||src[k]!=null)&&!Array.isArray(src[k]))throw new Error(k+' must be an array. No source data was discarded.');return bounded(src[k]||[],5000,k).map(x=>x&&typeof x==='object'&&!Array.isArray(x)?_kbSafeKeys(x):x);};
@@ -1597,11 +1635,13 @@ function kbNormalizeImported(raw,{restore=false}={}){
   const medsNorm=entityNorm('medications'),diagsNorm=entityNorm('diagnostics'),toolsNorm=entityNorm('scoringTools');
   const importedExamTraps=!restore&&(meta.examTraps===true||conditions.some(c=>(Array.isArray(c.contrastPartners)&&c.contrastPartners.length)||(c.facts||[]).some(f=>f&&(f.trapRole||f.contrastWith)))||[medsNorm,diagsNorm,toolsNorm].some(list=>list.some(e=>e&&((Array.isArray(e.contrastPartners)&&e.contrastPartners.length)||(Array.isArray(e.facts)&&e.facts.some(f=>f&&(f.trapRole||f.contrastWith)))))));
   const importedPlateBridge=!restore&&(meta.plateBridge===true||conditions.some(c=>(c.facts||[]).some(f=>f&&(f.clinicalLayer==='bridge'||f.plateSlot)))||[medsNorm,diagsNorm,toolsNorm].some(list=>list.some(e=>e&&(e.clinicalLayer==='bridge'||(Array.isArray(e.facts)&&e.facts.some(f=>f&&(f.clinicalLayer==='bridge'||f.plateSlot)))))));
+  const explicitBridges=Array.isArray(src.conceptBridges)?bounded(src.conceptBridges,500,'conceptBridges').filter(b=>b&&typeof b==='object'&&!Array.isArray(b)).map(b=>_kbSafeKeys(b)):null;
   // v18.4: medication, diagnostic and scoring-tool entries get facts and fact IDs here (normalizeKbEntities): an import
   // numbers them after the conditions' fresh IDs, a restore keeps every saved ID. A saved Knowledge Base needs no rebuild.
   const normalized=normalizeKbEntities({
-    ...(restore?src:{}),metadata:{...(restore?meta:{}),course:str(meta.course,'metadata.course'),exam:str(meta.exam,'metadata.exam'),createdAt:str(meta.createdAt,'metadata.createdAt'),schemaVersion:str(meta.schemaVersion,'metadata.schemaVersion')||'1.1',...(importedConcepts.length?{concepts:importedConcepts}:{}),...(importedConceptAuto?{conceptAuto:true}:{}),...(importedExamTraps?{examTraps:true}:{}),...(importedPlateBridge?{plateBridge:true}:{})},
+    ...(restore?src:{}),metadata:{...(restore?meta:{}),course:str(meta.course,'metadata.course'),exam:str(meta.exam,'metadata.exam'),createdAt:str(meta.createdAt,'metadata.createdAt'),schemaVersion:str(meta.schemaVersion,'metadata.schemaVersion')||'1.1',...(importedQuarter?{quarter:importedQuarter}:{}),...(importedAcuity?{acuityTier:importedAcuity}:{}),...(importedExamBlock?{examBlock:importedExamBlock}:{}),...(importedConcepts.length?{concepts:importedConcepts}:{}),...(importedConceptAuto?{conceptAuto:true}:{}),...(importedExamTraps?{examTraps:true}:{}),...(importedPlateBridge?{plateBridge:true}:{})},
     ...(numberedPoints&&numberedPoints.length?{numberedPoints}:{}),
+    ...(explicitBridges&&explicitBridges.length?{conceptBridges:explicitBridges}:{}),
     sources:bounded(src.sources||[],500,'sources').map(x=>x&&typeof x==='object'&&!Array.isArray(x)?_kbSafeKeys(x):x),conditions,
     medications:medsNorm,
     diagnostics:diagsNorm,
@@ -2496,6 +2536,223 @@ function kbCollectScopeCatalog(conditions){
   if(standaloneEntities.length)groups.push({heading:'Medications · Diagnostics · Scoring Tools',concept:'',items:standaloneEntities});
   return{concepts,hasRelated,groups};
 }
+// v25.1: deterministic zero-LLM Concept Bridge synthesis from exemplar relatedConcepts[] and explicit kb.conceptBridges[] overrides.
+function kbDeriveConceptBridges(kb){
+  if(!kb||typeof kb!=='object')return[];
+  const conds=Array.isArray(kb.conditions)?kb.conditions:[];
+  const norm=s=>String(s||'').replace(/\s+/g,' ').trim().toLowerCase();
+  const snake=s=>kbSlug(s).replace(/-/g,'_')||'concept';
+  const slug=s=>kbSlug(s)||'item';
+  // Index directed concept edges across exemplars & concept overviews to detect bidirectional bridges deterministically.
+  const directedEdges=new Set();
+  for(const c of conds){
+    if(!c||c.entityKind)continue;
+    const srcC=c.entryRole==='concept'?String(c.name||'').trim():String(c.concept||'').trim();
+    if(!srcC)continue;
+    const srcK=norm(srcC);
+    for(const rc of (Array.isArray(c.relatedConcepts)?c.relatedConcepts:[])){
+      const tgt=String(rc||'').replace(/\s+/g,' ').trim();
+      if(tgt&&norm(tgt)!==srcK)directedEdges.add(srcK+'->'+norm(tgt));
+    }
+  }
+  const byId=new Map();
+  const bucketRank={Patho:0,Look:1,Analyze:2,Treat:3,Educate:4};
+  const slopeRoles=new Set(['trend-slope','pseudo-improvement','therapy-overshoot']);
+  const tokensOf=s=>norm(s).split(/[^a-z0-9]+/).filter(w=>w.length>=4);
+
+  for(const c of conds){
+    if(!c||c.entityKind||c.entryRole==='concept')continue;
+    const srcConcept=String(c.concept||'').replace(/\s+/g,' ').trim();
+    const rels=Array.isArray(c.relatedConcepts)?c.relatedConcepts:[];
+    if(!srcConcept||!rels.length)continue;
+    const srcK=norm(srcConcept);
+    // RN-Exam Firewall: strictly exclude clinicalLayer==='bridge' (AGACNP graduate notes) from RN Concept Bridges.
+    const rnFacts=(Array.isArray(c.facts)?c.facts:[]).filter(f=>f&&f.text&&f.clinicalLayer!=='bridge');
+    const slopeFactIds=rnFacts.filter(f=>f.id&&slopeRoles.has(f.trapRole)).map(f=>f.id);
+    const exName=String(c.name||'').replace(/\s+/g,' ').trim();
+    const exSlug=slug(exName||c.id||'exemplar');
+    const exSnake=exSlug.replace(/-/g,'_');
+
+    for(const rawTarget of rels){
+      const tgtConcept=String(rawTarget||'').replace(/\s+/g,' ').trim();
+      if(!tgtConcept||norm(tgtConcept)===srcK)continue;
+      const tgtK=norm(tgtConcept);
+      const bridgeId='bridge.'+snake(srcConcept)+'_to_'+snake(tgtConcept)+'.'+exSnake;
+      if(byId.has(bridgeId))continue;
+      const tgtTokens=tokensOf(tgtConcept);
+      const mentionsTarget=f=>{
+        const tx=norm(f.text);
+        return tx.includes(tgtK)||tx.includes('concept bridge')||tgtTokens.some(w=>tx.includes(w));
+      };
+      const pathoFacts=rnFacts.filter(f=>f.latteBucket==='Patho');
+      const mechMention=pathoFacts.filter(mentionsTarget);
+      const mechPicked=(mechMention.length?mechMention:pathoFacts.filter(f=>f.conceptScope==='differentiator'||f.conceptScope==='delta')).slice(0,3);
+      const mechFallback=mechPicked.length?mechPicked:pathoFacts.slice(0,2);
+      const mechanismFactIds=mechFallback.map(f=>f.id).filter(Boolean);
+
+      // Build ordered P-LATE cascade steps (Patho -> Look -> Analyze -> Treat -> Educate)
+      const cascadeCandidates=[...rnFacts].sort((a,b)=>{
+        const br=(bucketRank[a.latteBucket]??9)-(bucketRank[b.latteBucket]??9);
+        if(br!==0)return br;
+        const mDiff=(mentionsTarget(b)?1:0)-(mentionsTarget(a)?1:0);
+        if(mDiff!==0)return mDiff;
+        const dDiff=(b.conceptScope==='differentiator'?2:b.trapRole?1:0)-(a.conceptScope==='differentiator'?2:a.trapRole?1:0);
+        if(dDiff!==0)return dDiff;
+        return (Number(a.tier)||2)-(Number(b.tier)||2);
+      });
+      const pickedCascade=[];
+      const bucketUsed=new Set();
+      for(const f of cascadeCandidates){
+        if(pickedCascade.length>=6)break;
+        if(!bucketUsed.has(f.latteBucket)||mentionsTarget(f)||slopeRoles.has(f.trapRole)){
+          bucketUsed.add(f.latteBucket);
+          pickedCascade.push({
+            factId:f.id||'',
+            bucket:f.latteBucket,
+            text:String(f.text||'').replace(/\s+/g,' ').trim(),
+            tier:Number(f.tier)||1,
+            ...(f.trapRole?{trapRole:f.trapRole}:{}),
+          });
+        }
+      }
+      const directionality=directedEdges.has(tgtK+'->'+srcK)?'bidirectional':'unidirectional';
+      byId.set(bridgeId,{
+        bridgeId,
+        sourceConcept:srcConcept,
+        targetConcept:tgtConcept,
+        sourceConceptKey:slug(srcConcept),
+        targetConceptKey:slug(tgtConcept),
+        triggerExemplarId:String(c.id||exSlug),
+        triggerExemplarKey:exSlug,
+        triggerExemplarName:exName,
+        directionality,
+        mechanismFactIds,
+        cascadeFacts:pickedCascade,
+        slopeRedFlagFactIds:slopeFactIds,
+      });
+    }
+  }
+  // Merge optional explicit kb.conceptBridges[] overrides deterministically.
+  if(Array.isArray(kb.conceptBridges)){
+    for(const eb of kb.conceptBridges){
+      if(!eb||typeof eb!=='object')continue;
+      const srcConcept=String(eb.sourceConcept||'').replace(/\s+/g,' ').trim();
+      const tgtConcept=String(eb.targetConcept||'').replace(/\s+/g,' ').trim();
+      if(!srcConcept||!tgtConcept)continue;
+      const exName=String(eb.triggerExemplarName||eb.triggerExemplarId||'').trim();
+      const bid=String(eb.bridgeId||('bridge.'+snake(srcConcept)+'_to_'+snake(tgtConcept)+'.'+snake(exName||'manual'))).trim();
+      const prev=byId.get(bid);
+      byId.set(bid,{
+        bridgeId:bid,
+        sourceConcept:srcConcept,
+        targetConcept:tgtConcept,
+        sourceConceptKey:slug(srcConcept),
+        targetConceptKey:slug(tgtConcept),
+        triggerExemplarId:String(eb.triggerExemplarId||(prev&&prev.triggerExemplarId)||slug(exName||'manual')),
+        triggerExemplarKey:slug(eb.triggerExemplarKey||exName||(prev&&prev.triggerExemplarKey)||'manual'),
+        triggerExemplarName:exName||(prev&&prev.triggerExemplarName)||'',
+        directionality:eb.directionality==='bidirectional'?'bidirectional':((prev&&prev.directionality)||'unidirectional'),
+        mechanismFactIds:Array.isArray(eb.mechanismFactIds)?eb.mechanismFactIds.map(x=>String(x||'').trim()).filter(Boolean):((prev&&prev.mechanismFactIds)||[]),
+        // v25.1: enforce RN-Exam Firewall on explicit conceptBridges overrides so clinicalLayer:'bridge' facts never enter RN cascades.
+        cascadeFacts:Array.isArray(eb.cascadeFacts)?eb.cascadeFacts.filter(f=>f&&typeof f==='object'&&f.clinicalLayer!=='bridge'&&String(f.text||'').trim()).map(f=>({factId:String(f.factId||f.id||'').trim(),bucket:String(f.bucket||f.latteBucket||'Patho').trim(),text:String(f.text||'').replace(/\s+/g,' ').trim(),tier:Number(f.tier)||1,...(f.trapRole?{trapRole:String(f.trapRole)}:{})})):((prev&&prev.cascadeFacts)||[]),
+        slopeRedFlagFactIds:Array.isArray(eb.slopeRedFlagFactIds)?eb.slopeRedFlagFactIds.map(x=>String(x||'').trim()).filter(Boolean):((prev&&prev.slopeRedFlagFactIds)||[]),
+      });
+    }
+  }
+  return [...byId.values()].sort((a,b)=>a.sourceConcept.localeCompare(b.sourceConcept)||a.targetConcept.localeCompare(b.targetConcept)||a.triggerExemplarName.localeCompare(b.triggerExemplarName));
+}
+// v25.1: cross-quarter Concept Baseline importer — copies selected parent concept nodes (and shared facts) from a prior KB
+// into targetKb, stamps inheritedFromKbKey/inheritedQuarter, and deduplicates exact (bucket, text) duplicates out of sibling exemplars.
+function kbImportConceptBaselines(targetKb,sourceKb,opts={}){
+  if(!targetKb||typeof targetKb!=='object'||!sourceKb||typeof sourceKb!=='object'){
+    return{kb:targetKb,importedConcepts:[],addedFacts:0,dedupedExemplarFacts:0};
+  }
+  const norm=s=>String(s||'').replace(/\s+/g,' ').trim().toLowerCase();
+  const wanted=Array.isArray(opts&&opts.conceptNames)&&opts.conceptNames.length
+    ?new Set(opts.conceptNames.map(norm).filter(Boolean))
+    :null;
+  const srcConcepts=(Array.isArray(sourceKb.conditions)?sourceKb.conditions:[]).filter(c=>{
+    if(!c||c.entryRole!=='concept')return false;
+    if(wanted&&!wanted.has(norm(c.name)))return false;
+    return true;
+  });
+  if(!srcConcepts.length)return{kb:targetKb,importedConcepts:[],addedFacts:0,dedupedExemplarFacts:0};
+
+  const srcKbKey=String((opts&&opts.sourceKbKey)||(typeof genLedgerKbKey==='function'?genLedgerKbKey(sourceKb):'')).trim();
+  const srcQuarter=kbNormalizeQuarter((opts&&opts.sourceQuarter)||(sourceKb.metadata&&sourceKb.metadata.quarter)||'');
+  const nextConds=(Array.isArray(targetKb.conditions)?targetKb.conditions:[]).map(c=>({...c,aliases:[...(c.aliases||[])],facts:(c.facts||[]).map(f=>({...f}))}));
+  // Find max existing numeric fact-N across conditions & standalone entities so existing IDs never collide or shift.
+  let maxFactN=0;
+  const scanFactMax=arr=>{for(const g of (arr||[]))for(const f of ((g&&g.facts)||[])){const m=String(f&&f.id||'').match(/^fact-(\d+)$/i);if(m)maxFactN=Math.max(maxFactN,Number(m[1]));}};
+  scanFactMax(nextConds);scanFactMax(targetKb.medications);scanFactMax(targetKb.diagnostics);scanFactMax(targetKb.scoringTools);
+  const usedIds=new Set(nextConds.map(c=>c.id).filter(Boolean));
+  const factKey=f=>norm(f.latteBucket)+'|'+norm(f.text);
+
+  const importedConcepts=[];
+  let addedFacts=0,dedupedExemplarFacts=0;
+  for(const sc of srcConcepts){
+    const cName=String(sc.name||'').replace(/\s+/g,' ').trim();
+    const cNorm=norm(cName);
+    if(!cNorm)continue;
+    const allSrcFacts=(Array.isArray(sc.facts)?sc.facts:[]).filter(f=>f&&String(f.text||'').trim());
+    const sharedOnly=allSrcFacts.filter(f=>f.conceptScope==='shared');
+    const baselineFacts=(sharedOnly.length?sharedOnly:allSrcFacts).filter(f=>f.clinicalLayer!=='bridge');
+    if(!baselineFacts.length)continue;
+
+    let targetNode=nextConds.find(c=>c.entryRole==='concept'&&norm(c.name)===cNorm);
+    if(!targetNode){
+      let cid=kbSlug(cName)||'concept';let k=2;
+      while(usedIds.has(cid))cid=(kbSlug(cName)||'concept')+'-'+(k++);
+      usedIds.add(cid);
+      targetNode={
+        id:cid,name:cName,aliases:[...(sc.aliases||[])],entryRole:'concept',
+        ...(Array.isArray(sc.relatedConcepts)&&sc.relatedConcepts.length?{relatedConcepts:[...sc.relatedConcepts]}:{}),
+        ...(srcKbKey?{inheritedFromKbKey:srcKbKey}:{}),
+        ...(srcQuarter?{inheritedQuarter:srcQuarter}:{}),
+        facts:[],
+      };
+      nextConds.push(targetNode);
+    }else{
+      if(srcKbKey&&!targetNode.inheritedFromKbKey)targetNode.inheritedFromKbKey=srcKbKey;
+      if(srcQuarter&&!targetNode.inheritedQuarter)targetNode.inheritedQuarter=srcQuarter;
+    }
+    const existingKeys=new Set((targetNode.facts||[]).map(factKey));
+    let nodeAdded=0;
+    for(const bf of baselineFacts){
+      const fk=factKey(bf);
+      if(existingKeys.has(fk))continue;
+      existingKeys.add(fk);
+      targetNode.facts.push({
+        ...bf,
+        id:'fact-'+(++maxFactN),
+        conceptScope:'shared',
+        sources:Array.isArray(bf.sources)?bf.sources.map(s=>({...s})):[],
+      });
+      addedFacts++;nodeAdded++;
+    }
+    // Deduplicate identical baseline (bucket, text) facts out of sibling exemplars under this concept.
+    const parentKeys=new Set((targetNode.facts||[]).map(factKey));
+    for(const ex of nextConds){
+      if(!ex||ex===targetNode||ex.entryRole==='concept'||norm(ex.concept)!==cNorm)continue;
+      const before=ex.facts.length;
+      ex.facts=ex.facts.filter(f=>!parentKeys.has(factKey(f)));
+      dedupedExemplarFacts+=(before-ex.facts.length);
+    }
+    if(nodeAdded>0||!importedConcepts.includes(cName))importedConcepts.push(cName);
+  }
+  const existingMetaConcepts=Array.isArray(targetKb.metadata&&targetKb.metadata.concepts)?targetKb.metadata.concepts:[];
+  const mergedMetaConcepts=[...new Set([...existingMetaConcepts,...importedConcepts])];
+  const ordered=kbOrderByConcept(nextConds);
+  const nextKb={
+    ...targetKb,
+    metadata:{
+      ...(targetKb.metadata||{}),
+      ...(mergedMetaConcepts.length?{concepts:mergedMetaConcepts}:{}),
+    },
+    conditions:ordered,
+  };
+  return{kb:nextKb,importedConcepts,addedFacts,dedupedExemplarFacts};
+}
 
 // v17.4: facts with text, across every condition; the Anki run refuses to start without any (see AnkiGenerator.run).
 function kbUsableFactCount(kb){return ((kb&&kb.conditions)||[]).reduce((n,c)=>n+((c&&c.facts)||[]).filter(f=>f&&String(f.text||'').trim()).length,0);}
@@ -3198,7 +3455,7 @@ async function cardTranscribe(apiKey,model,level,file,opts){
   const schema=typeof CARD_TRANSCRIBE_JSON_SCHEMA==='object'?CARD_TRANSCRIBE_JSON_SCHEMA:undefined;
   // v20.2: place static CARD_TRANSCRIBE_PROMPT in systemInstruction before per-image bytes for Gemini implicit prefix caching.
   const raw=await geminiRequest(apiKey,model,{systemInstruction:{parts:[{text:CARD_TRANSCRIBE_PROMPT}]},contents:[{parts:[{inlineData:{mimeType:payload.mimeType,data:payload.data}}]}],
-    generationConfig:{responseMimeType:'application/json',...(schema?{responseJsonSchema:schema}:{}),thinkingConfig:{thinkingLevel:level}}},Object.assign({stream:true},opts||{})); // v17.13: the ceiling comes from geminiRequest
+    generationConfig:{responseMimeType:'application/json',maxOutputTokens:16384,...(schema?{responseJsonSchema:schema}:{}),thinkingConfig:{thinkingLevel:level}}},Object.assign({stream:true},opts||{})); // v25.1: scoped 16384 budget (geminiGenerationConfig protects Argon/Carbon >=65536)
   const p=extractJSON(raw);
   if(!p||!Array.isArray(p.sections))throw new Error('response was not a card transcript');
   // v16.9: the outer array alone admitted a null section, which threw while reading its heading,

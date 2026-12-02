@@ -120,7 +120,21 @@ function KnowledgeBaseBuilder(){
   },[K.knowledgeBase]);
   // v15.8: release worker-side PDF documents on unmount. Collecting the File does not free
   // them; pdf.js holds each document in the worker until destroy() is called.
-  const [files,setFiles]=useState([]),[course,setCourse]=useState(''),[exam,setExam]=useState(''),[busy,setBusy]=useState(false),[prog,setProg]=useState(0),[error,setError]=useState(''),[warnings,setWarnings]=useState([]),[selected,setSelected]=useState(null);const fileRef=useRef(null),importRef=useRef(null),abortRef=useRef(null);
+  const [files,setFiles]=useState([]),[course,setCourse]=useState(''),[exam,setExam]=useState(''),[kbQuarter,setKbQuarter]=useState(()=>K.knowledgeBase?.metadata?.quarter||''),[kbAcuityTier,setKbAcuityTier]=useState(()=>K.knowledgeBase?.metadata?.acuityTier||''),[kbExamBlock,setKbExamBlock]=useState(()=>K.knowledgeBase?.metadata?.examBlock||''),[busy,setBusy]=useState(false),[prog,setProg]=useState(0),[error,setError]=useState(''),[warnings,setWarnings]=useState([]),[selected,setSelected]=useState(null);const fileRef=useRef(null),importRef=useRef(null),baselineFileRef=useRef(null),abortRef=useRef(null);
+  // v25.1: keep spiral metadata inputs synced when a KB is restored from IndexedDB or switched via Suite Vault so editing one field never wipes the others.
+  useEffect(()=>{
+    const m=K.knowledgeBase&&K.knowledgeBase.metadata;
+    if(!m||!(K.knowledgeBase.conditions||[]).length)return;
+    setKbQuarter(m.quarter||'');
+    setKbAcuityTier(m.acuityTier||'');
+    setKbExamBlock(m.examBlock||'');
+  },[K.knowledgeBase]);
+  const [kbSyncState,setKbSyncState]=useState({busy:false,msg:'',err:''});
+  const [stripNpBridgeOnSync,setStripNpBridgeOnSync]=useState(false);
+  const [vaultKbs,setVaultKbs]=useState([]);
+  const [baselineBusy,setBaselineBusy]=useState(false);
+  const [baselineMsg,setBaselineMsg]=useState('');
+  const [baselineErr,setBaselineErr]=useState('');
   const [verifyPass,setVerifyPass]=useState(KB_DEFAULT_AUDIT);
   const [chunkChars,setChunkChars]=useState(KB_DEFAULT_CHUNK_CHARS);
   const [overlapUnits,setOverlapUnits]=useState(KB_DEFAULT_OVERLAP);
@@ -189,7 +203,66 @@ function KnowledgeBaseBuilder(){
   // v16.7: input reset and drop completion invalidate their FileList before deferred React updates; capture the selected files during the event.
   // v21.8: auto-assign unambiguous textbook Bridge roles (Lehne/Porth/Jarvis) and Giddens concepts on Step 01 file drop; typeof guard keeps isolated FileList-lifetime tests pure.
   const addFiles=fl=>{const selected=Array.from(fl).filter(f=>/\.(pdf|pptx|jpe?g|png|webp|heic|heif)$/i.test(f.name));if(typeof kbInferUploadDropMeta==='function'&&selected.length){const meta=kbInferUploadDropMeta(selected,cardFileId);const rIds=Object.keys(meta.rolesById);if(rIds.length)setSourceRoles(p=>{const n={...p};for(const k of rIds)if(!n[k])n[k]=meta.rolesById[k];return n;});if(meta.concepts.length)setKbConcepts(prev=>kbMergeConceptInput(prev,meta.concepts));}setFiles(p=>[...p,...selected.filter(f=>!p.some(x=>x.name===f.name&&x.size===f.size&&x.lastModified===f.lastModified))]);};
-  const importJSON=file=>kbImportJsonWithEnv({kbConfirmReplace,replacementSlot,setBusy,K,setCourse,setExam,setSelected,setKbConcepts,setKbConceptAuto,setKbExamTraps,setError,setWarnings,abortRef},file);
+  const importJSON=file=>kbImportJsonWithEnv({kbConfirmReplace,replacementSlot,setBusy,K,setCourse,setExam,setKbQuarter,setKbAcuityTier,setKbExamBlock,setSelected,setKbConcepts,setKbConceptAuto,setKbExamTraps,setError,setWarnings,abortRef},file);
+  const applySpiralMetaToKb=()=>{
+    const q=kbNormalizeQuarter(kbQuarter),aq=kbNormalizeAcuityTier(kbAcuityTier),eb=kbNormalizeExamBlock(kbExamBlock);
+    K.setKnowledgeBase(prev=>{
+      const m={...(prev.metadata||{})};
+      if(q)m.quarter=q;else delete m.quarter;
+      if(aq)m.acuityTier=aq;else delete m.acuityTier;
+      if(eb)m.examBlock=eb;else delete m.examBlock;
+      return {...prev,metadata:m};
+    });
+    setKbSyncState({busy:false,msg:'Updated active KB spiral metadata'+(q?' ('+q+')':'')+'.',err:''});
+  };
+  const loadVaultKbListForBaseline=async()=>{
+    setBaselineErr('');setBaselineMsg('');
+    if(typeof SuiteVaultClient==='undefined'||!SuiteVaultClient.isHostedMode()||!SuiteVaultClient.isUnlocked()){
+      setBaselineErr('Unlock the hosted Study Suite Vault (or pick a local .json KB file) to import Concept Baselines.');
+      return;
+    }
+    setBaselineBusy(true);
+    try{
+      const list=await SuiteVaultClient.listKbs();
+      setVaultKbs(Array.isArray(list)?list:[]);
+      if(!list||!list.length)setBaselineMsg('No cloud KBs stored in Study Suite Vault yet.');
+    }catch(e){setBaselineErr(e?.message||String(e));}
+    finally{setBaselineBusy(false);}
+  };
+  const runBaselineImportFromKb=(srcKb,srcLabel='')=>{
+    setBaselineErr('');
+    const res=kbImportConceptBaselines(K.knowledgeBase,srcKb);
+    if(!res.importedConcepts.length){
+      setBaselineErr('No Concept Overview (entryRole: "concept") baseline nodes were found in '+(srcLabel||'that KB')+'.');
+      return;
+    }
+    K.setKnowledgeBase(res.kb);
+    setBaselineMsg(`Imported ${res.importedConcepts.length} concept baseline(s) (${res.importedConcepts.join(', ')}) · +${res.addedFacts} shared fact(s)${res.dedupedExemplarFacts?` · deduplicated ${res.dedupedExemplarFacts} repeated exemplar fact(s)`:''}.`);
+  };
+  const importBaselinesFromVaultKb=async(kbId,title)=>{
+    setBaselineBusy(true);setBaselineErr('');setBaselineMsg('');
+    try{
+      const pulled=await SuiteVaultClient.pullKb(kbId);
+      if(!pulled||!pulled.kb)throw new Error('Could not load cloud KB "'+kbId+'".');
+      runBaselineImportFromKb(pulled.kb,title||kbId);
+    }catch(e){setBaselineErr(e?.message||String(e));}
+    finally{setBaselineBusy(false);}
+  };
+  const importBaselinesFromFile=e=>{
+    const f=e.target.files&&e.target.files[0];if(!f)return;
+    setBaselineErr('');setBaselineMsg('');
+    if(f.size>KB_IMPORT_MAX_BYTES){setBaselineErr('KB file exceeds 25 MB limit.');e.target.value='';return;}
+    const r=new FileReader();
+    r.onload=ev=>{
+      try{
+        const parsed=JSON.parse(String(ev.target?.result||''));
+        const normRes=kbNormalizeImported(parsed);
+        runBaselineImportFromKb(normRes.kb,f.name);
+      }catch(err){setBaselineErr(err?.message||String(err));}
+    };
+    r.readAsText(f);
+    e.target.value='';
+  };
   // v15.3 (Gemini's BUG-02, verified): both build and import REPLACE the whole KB, and
   // the persistence effect then overwrites IndexedDB — cross-session incremental building
   // silently destroyed prior work. This guard makes replacement explicit. True MERGE is
@@ -207,7 +280,7 @@ function KnowledgeBaseBuilder(){
     if(!kbHandoff||!kbHandoff.sentAt||kbHandoff.sentAt===lastHandoffRef.current)return;
     lastHandoffRef.current=kbHandoff.sentAt;
     if(kbHandoff.course)setCourse(kbHandoff.course);
-    if(kbHandoff.exam)setExam(kbHandoff.exam);
+    if(kbHandoff.exam){setExam(kbHandoff.exam);setKbExamBlock(prev=>prev||kbHandoff.exam);}
     if(kbHandoff.concepts!=null)setKbConcepts(kbHandoff.concepts);
     setKbConceptAuto(true);setKbExamTraps(true);setFocusMode('prioritize');setKbKeepSafetyT1(true);
     if(kbHandoff.outcomes!=null)setKbOutcomes(kbHandoff.outcomes);
@@ -242,7 +315,7 @@ function KnowledgeBaseBuilder(){
   // v17.3: keyed by file identity rather than basename; two photos can share a name.
   const identityConflicts=useMemo(()=>{const ids=new Set(files.filter(cardIsImage).map(cardFileId));return Object.entries(transcripts).filter(([id,entry])=>ids.has(id)&&cardIdentityConflict(entry));},[transcripts,files]);
   const exportTranscripts=()=>downloadBlob(new Blob([JSON.stringify(kbBuildCardTranscriptsExport(cardChunks,transcripts,txReviewed,cardGate),null,2)],{type:'application/json'}),'card-transcripts-'+new Date().toISOString().slice(0,10)+'.json');
-  const build=()=>kbBuildWithEnv({cfg,files,currentFiles,kbConfirmReplace,replacementSlot,setBusy,setError,setWarnings,setProg,setDiag,setLogs,setSelected,addLog,abortRef,kbConcepts,kbConceptAuto,kbExamTraps,kbPlateBridge,kbCapBridgeTier,kbKeepSafetyT1,defaultSourceRoles,sourceRoles,sourcePageRanges,kbOutcomes,kbPoints,kbExtra,focusMode,cardGate,chunkChars,overlapUnits,probeComposition,laneCount,verifyPass,course,exam,ownBuildKbRef,K});
+  const build=()=>kbBuildWithEnv({cfg,files,currentFiles,kbConfirmReplace,replacementSlot,setBusy,setError,setWarnings,setProg,setDiag,setLogs,setSelected,addLog,abortRef,kbConcepts,kbConceptAuto,kbExamTraps,kbPlateBridge,kbCapBridgeTier,kbKeepSafetyT1,defaultSourceRoles,sourceRoles,sourcePageRanges,kbOutcomes,kbPoints,kbExtra,focusMode,cardGate,chunkChars,overlapUnits,probeComposition,laneCount,verifyPass,course,exam,kbQuarter,kbAcuityTier,kbExamBlock,ownBuildKbRef,K});
   const exportDiag=()=>{if(diag)downloadBlob(new Blob([JSON.stringify(kbBuildExportDiag(diag,course,exam),null,2)],{type:'application/json'}),'LATTE-Extraction-Diagnostics-'+new Date().toISOString().slice(0,10)+'.json');};
   // v15.14: Build was gated only on busy/apiKey/files, so it was clickable mid-transcription
   // and clickable on cards nobody had looked at. Named conditions rather than one long
@@ -286,6 +359,7 @@ function KnowledgeBaseBuilder(){
   // which every App re-render triggers (API-key keystrokes, save-status ticks, tab switches).
   const conceptAudit=useMemo(()=>typeof auditKbConcepts==='function'&&(view.conditions||[]).length?auditKbConcepts(view):null,[view]);
   const trapAudit=useMemo(()=>typeof auditKbExamTraps==='function'&&(view.conditions||[]).length?auditKbExamTraps(view):null,[view]);
+  const kbBridges=useMemo(()=>typeof kbDeriveConceptBridges==='function'&&(kb.conditions||[]).length?kbDeriveConceptBridges(kb):[],[kb]);
   const buildExportMd=()=>renderKBMarkdown(view,kbTrapWorksheet?{showEmptyTrapWorksheet:true}:undefined);
   const selTrapProj=useMemo(()=>sel&&typeof kbProjectExamTraps==='function'?kbProjectExamTraps(sel,kb,{showEmptyTrapWorksheet:kbTrapWorksheet}):null,[sel,kb,kbTrapWorksheet]);
   const selConceptMat=useMemo(()=>sel&&typeof kbProjectConceptMatrix==='function'?kbProjectConceptMatrix(sel,kb):null,[sel,kb]);
@@ -320,6 +394,33 @@ function KnowledgeBaseBuilder(){
       </label>;})}
     </div>
     <div className="form-grid" style={{margin:'12px 0 10px'}}><div className="field-block"><label htmlFor="kb-course">Course <span className="badge-opt">optional</span></label><input id="kb-course" type="text" value={course} onChange={e=>setCourse(e.target.value)} placeholder="Course name"/></div><div className="field-block"><label htmlFor="kb-exam">Exam / unit <span className="badge-opt">optional</span></label><input id="kb-exam" type="text" value={exam} onChange={e=>setExam(e.target.value)} placeholder="Exam or unit name"/></div></div>
+    <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(130px,1fr))',gap:8,marginBottom:10}}>
+      <div className="field-block" style={{marginBottom:0}}><label htmlFor="kb-quarter" style={{fontSize:11.5}}>Quarter <span className="badge-opt">spiral</span></label><input id="kb-quarter" type="text" value={kbQuarter} onChange={e=>setKbQuarter(e.target.value)} placeholder="2027-Q1"/></div>
+      <div className="field-block" style={{marginBottom:0}}><label htmlFor="kb-acuity" style={{fontSize:11.5}}>Acuity tier</label><select id="kb-acuity" value={kbAcuityTier} onChange={e=>setKbAcuityTier(e.target.value)}><option value="">Auto / none</option>{KB_ACUITY_TIERS.map(t=><option key={t} value={t}>{t}</option>)}</select></div>
+      <div className="field-block" style={{marginBottom:0}}><label htmlFor="kb-exam-block" style={{fontSize:11.5}}>Exam block</label><input id="kb-exam-block" type="text" value={kbExamBlock} onChange={e=>setKbExamBlock(e.target.value)} placeholder="Exam 1"/></div>
+    </div>
+    {(kb.conditions||[]).length>0&&<div style={{display:'flex',gap:6,flexWrap:'wrap',alignItems:'center',marginBottom:10}}>
+      <button type="button" className="btn-secondary" style={{fontSize:11,padding:'3px 9px'}} onClick={applySpiralMetaToKb}>Tag active KB with Quarter / Acuity</button>
+      <details style={{flex:1,minWidth:200}}>
+        <summary style={{cursor:'pointer',fontSize:11.5,color:'var(--accent)',fontWeight:600}}>♻ Import Concept Baselines from prior KB</summary>
+        <div style={{marginTop:6,padding:'7px 9px',borderRadius:6,border:'1px solid var(--border)',background:'var(--bg-deep)',fontSize:11.5}}>
+          <div style={{color:'var(--text-dim)',marginBottom:6}}>Copy parent Concept Overview shared baselines from a prior quarter without duplicating facts across sibling exemplars.</div>
+          <div style={{display:'flex',gap:6,flexWrap:'wrap',alignItems:'center'}}>
+            <button type="button" className="btn-secondary" disabled={baselineBusy} style={{fontSize:11,padding:'3px 8px'}} onClick={loadVaultKbListForBaseline}>{baselineBusy?'Loading…':'☁ Browse Vault KBs'}</button>
+            <button type="button" className="btn-secondary" disabled={baselineBusy} style={{fontSize:11,padding:'3px 8px'}} onClick={()=>baselineFileRef.current?.click()}>📂 Pick prior KB .json</button>
+            <input ref={baselineFileRef} type="file" accept=".json" style={{display:'none'}} onChange={importBaselinesFromFile}/>
+          </div>
+          {vaultKbs.length>0&&<div style={{marginTop:6,display:'flex',flexDirection:'column',gap:4,maxHeight:130,overflowY:'auto'}}>
+            {vaultKbs.map(vk=><div key={vk.id} style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:6,padding:'3px 6px',borderRadius:4,border:'1px solid var(--border)',background:'var(--bg-card)'}}>
+              <span style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{vk.label?.title||vk.id}</span>
+              <button type="button" className="btn-secondary" disabled={baselineBusy} style={{fontSize:10.5,padding:'2px 7px'}} onClick={()=>importBaselinesFromVaultKb(vk.id,vk.label?.title||vk.id)}>Import Baselines</button>
+            </div>)}
+          </div>}
+          {baselineErr&&<div style={{color:'var(--accent-red)',marginTop:5}}>⚠ {baselineErr}</div>}
+          {baselineMsg&&<div style={{color:'var(--accent-green)',marginTop:5}}>✓ {baselineMsg}</div>}
+        </div>
+      </details>
+    </div>}
     <div className="field-block" style={{marginBottom:6}}>
       <label htmlFor="kb-concepts">Overarching concept(s) <span className="badge-opt">optional · concept curriculum</span></label>
       <input id="kb-concepts" type="text" value={kbConcepts} onChange={e=>setKbConcepts(e.target.value)} placeholder="e.g. Perfusion, Gas Exchange, Intracranial Regulation"/>
@@ -731,12 +832,21 @@ function KnowledgeBaseBuilder(){
         </div>}
       </div>}
       <KbTrapAuditBanner trapAudit={trapAudit}/>
-      <ResultsHead title="Reusable P-LATE Knowledge Base" count={<>{kb.conditions.length} conditions{entries?' · '+entries+' medication, diagnostic and tool entries':''} · {facts} facts</>}>
+      {kbBridges.length>0&&<details style={{marginBottom:12,padding:'9px 12px',borderRadius:8,border:'1px solid var(--border)',background:'var(--bg-input)',fontSize:12}}>
+        <summary style={{cursor:'pointer',fontWeight:600,color:'var(--text-bright)'}}>🔗 Derived Cross-Concept Bridges ({kbBridges.length}) <span className="badge-opt">zero-LLM · RN Core</span></summary>
+        <div style={{marginTop:7,display:'flex',flexDirection:'column',gap:5}}>
+          {kbBridges.map(br=><div key={br.bridgeId} style={{padding:'6px 8px',borderRadius:6,border:'1px solid var(--border)',background:'var(--bg-card)',fontSize:11.5}}>
+            <b style={{color:'var(--accent)'}}>{br.sourceConcept} {br.directionality==='bidirectional'?'↔':'→'} {br.targetConcept}</b> via <b>{br.triggerExemplarName}</b> <span style={{color:'var(--text-dim)'}}>· {br.cascadeFacts.length} cascade fact(s){br.slopeRedFlagFactIds.length?` · ${br.slopeRedFlagFactIds.length} slope red flag(s)`:''}</span>
+          </div>)}
+        </div>
+      </details>}
+      <ResultsHead title="Reusable P-LATE Knowledge Base" count={<>{kb.conditions.length} conditions{entries?' · '+entries+' medication, diagnostic and tool entries':''} · {facts} facts{kb.metadata?.quarter?' · '+kb.metadata.quarter:''}{kb.metadata?.acuityTier?' · '+kb.metadata.acuityTier:''}</>}>
         <div className="segmented-control" role="group" aria-label="Knowledge Base view">
           <button aria-pressed={kbView==='study'} onClick={()=>setKbView('study')}>Study view</button>
           <button aria-pressed={kbView==='facts'} onClick={()=>setKbView('facts')}>Facts</button>
-        </div><label style={{display:'inline-flex',alignItems:'center',gap:5,fontSize:12,color:'var(--text-dim)',cursor:'pointer'}} title="Show fill-in-the-blank Exam Trap Block scaffolding ([not stated in source]) even on older KBs without trap metadata"><input id="kb-trap-worksheet" type="checkbox" checked={kbTrapWorksheet} onChange={e=>setKbTrapWorksheet(e.target.checked)} style={{accentColor:'var(--accent)'}}/>Show empty trap worksheet (<code>[not stated in source]</code>)</label><button className="btn-secondary" onClick={()=>copyText(JSON.stringify(kb,null,2))}>Copy JSON</button><button className="btn-secondary" onClick={()=>downloadBlob(new Blob([JSON.stringify(kb,null,2)],{type:'application/json'}),'LATTE-Knowledge-Base.json')}>⬇ JSON</button><button className="btn-secondary" onClick={()=>exportAsMd(buildExportMd(),'LATTE-Study-View.md')}>⬇ Study View</button><button className="btn-secondary" onClick={()=>exportAsPdf(buildExportMd(),'LATTE Study View',course+(exam?' · '+exam:''))}>🖨 PDF</button>
+        </div><label style={{display:'inline-flex',alignItems:'center',gap:5,fontSize:12,color:'var(--text-dim)',cursor:'pointer'}} title="Show fill-in-the-blank Exam Trap Block scaffolding ([not stated in source]) even on older KBs without trap metadata"><input id="kb-trap-worksheet" type="checkbox" checked={kbTrapWorksheet} onChange={e=>setKbTrapWorksheet(e.target.checked)} style={{accentColor:'var(--accent)'}}/>Show empty trap worksheet (<code>[not stated in source]</code>)</label><label style={{display:'inline-flex',alignItems:'center',gap:5,fontSize:12,color:'var(--text-dim)',cursor:'pointer'}} title="When checked, strips AGACNP clinicalLayer:bridge facts completely before syncing to NCLEX Pro instead of isolating them in the hidden npBridge array."><input id="kb-strip-np-bridge" type="checkbox" checked={stripNpBridgeOnSync} onChange={e=>setStripNpBridgeOnSync(e.target.checked)} style={{accentColor:'var(--accent)'}}/>Strip NP Bridge on sync</label><button className="btn-secondary" onClick={()=>copyText(JSON.stringify(kb,null,2))}>Copy JSON</button><button className="btn-secondary" onClick={()=>downloadBlob(new Blob([JSON.stringify(kb,null,2)],{type:'application/json'}),'LATTE-Knowledge-Base.json')}>⬇ JSON</button><button className="btn-secondary" onClick={()=>exportAsMd(buildExportMd(),'LATTE-Study-View.md')}>⬇ Study View</button><button className="btn-secondary" onClick={()=>exportAsPdf(buildExportMd(),'LATTE Study View',course+(exam?' · '+exam:''))}>🖨 PDF</button><button className="btn-primary" disabled={kbSyncState.busy} onClick={()=>nclexProRunKbUiSync(kb,cfg.nclexProPass,setKbSyncState,cfg.nclexProUrl,{stripNpBridge:stripNpBridgeOnSync})}>{kbSyncState.busy?'⟳ Syncing…':'☁ Sync Study Guide to NCLEX Pro'}</button><button className="btn-secondary" onClick={()=>nclexProDownloadKbBriefJson(kb,'NCLEX-Pro-Sync-KB-Brief.json',{stripNpBridge:stripNpBridgeOnSync})}>⬇ KB Brief .json</button>
       </ResultsHead>
+      {typeof NclexProSyncBanner==='function'&&<NclexProSyncBanner state={kbSyncState}/>}
       <div className="output-container"><div className="kb-browser"><div className="kb-condition-list" role="group" aria-label="Knowledge Base conditions">{view.conditions.map(c=><button key={c.id} className="kb-condition" style={c.entryRole==='concept'?{borderColor:'var(--accent)',background:'rgba(56,189,248,0.06)'}:(!c.entityKind&&c.concept)?{paddingLeft:20}:undefined} aria-pressed={selected===c.id} onClick={()=>setSelected(c.id)}><span className="kb-condition-name">{c.entryRole==='concept'?'◆ ':(!c.entityKind&&c.concept)?'↳ ':''}{c.name}{c.entryRole==='concept'&&<span style={{color:'var(--accent)',fontWeight:500}}> · concept</span>}{!c.entityKind&&c.entryRole!=='concept'&&c.concept&&<span style={{color:'var(--text-dim)',fontWeight:400}}> · {c.concept}</span>}{c.entityKind&&<span style={{color:'var(--text-dim)',fontWeight:400}}> · {c.entityKind}{c.concept?' ('+c.concept+')':''}</span>}</span><span className="kb-condition-count">{c.facts.length}</span></button>)}</div><div className="output-body">{!sel?<div>Select a condition.</div>:kbView==='facts'?<KBFactList condition={sel} showEmptyTrapWorksheet={kbTrapWorksheet}/>:<><div dangerouslySetInnerHTML={{__html:selHtml}}/>{selConceptMat&&<div style={{marginTop:10}}><button type="button" className="btn-secondary" style={{padding:'4px 10px',fontSize:12}} onClick={()=>copyText(kbFormatConceptMatrixText(selConceptMat))}>📋 Copy Sibling P-LATE Matrix</button></div>}{selTrapProj&&(selTrapProj.hasExplicitTrap?<div style={{marginTop:10}}><button type="button" className="btn-secondary" style={{padding:'4px 10px',fontSize:12}} onClick={()=>copyText(kbFormatExamTrapText(selTrapProj))}>📋 Copy Exam Trap Block</button></div>:<KBExamTrapCard condition={sel} showEmptyTrapWorksheet={true}/>)}</>}</div></div></div></>}
     {!(kb.conditions||[]).length&&!busy&&<EmptyState mark="◆" title="No Knowledge Base yet" note="Everything else in the suite reads from this one source of cited facts. Build it once and Priority, Anki, NCLEX and Cases all reuse it." steps={['Add PDFs, PPTX decks or flashcard photos on the left.','Optionally narrow the focus to what your exam actually covers.','Build — every fact keeps its verbatim source quote and page pointer.']}/>}
   </Workbench>;

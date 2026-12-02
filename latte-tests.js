@@ -16,7 +16,7 @@
 'use strict';
 const fs = require('fs');
 const { NAME_CLASH_RE, resolveSuiteFile, extractAnchoredRegex } = require('./tools/repo-checks');
-const EXPECTED_ASSERTIONS = 4277;
+const EXPECTED_ASSERTIONS = 4349;
 
 let file;
 try {
@@ -2309,9 +2309,9 @@ section('v15.16 — Anki preview and style checks');
   t('clearing style warnings never rechecks a manually excluded note',edited[0].keep===false);
   // Capture the actual export callback using a tiny Blob recorder; no file download
   // or Gemini call occurs. A review-only filter must not shrink exported coverage.
-  const exportSource=spanFrom('const exportTxt=useCallback(', '  },[cards,batch,current,tierFilter,ankiHeader,includeSources,includeTrapAudit,trapAuditMode,includeSuiteSourceTag,effSuiteSourceTag,alwaysStampRnCore]);', 'function AnkiGenerator()');
+  const exportSource=spanFrom('const exportTxt=useCallback(', '  },[cards,batch,current,tierFilter,ankiHeader,includeSources,includeTrapAudit,trapAuditMode,includeSuiteSourceTag,effSuiteSourceTag,alwaysStampRnCore,includeQuarterTag,effQuarterTag,skipExportedBaselines,baselineRegCheck,recordExportedBaselines]);', 'function AnkiGenerator()');
   let exported='';
-  const makeExport=(cards,filtered,tier,header)=>new Function('cards','filteredCards','tierFilter','ankiHeader','downloadBlob','useCallback','Blob',helpers+'const current=true,batch=null,includeSources=false,includeTrapAudit=true,trapAuditMode="open",includeSuiteSourceTag=false,effSuiteSourceTag="",alwaysStampRnCore=false;'+exportSource+';return exportTxt;')(
+  const makeExport=(cards,filtered,tier,header)=>new Function('cards','filteredCards','tierFilter','ankiHeader','downloadBlob','useCallback','Blob',helpers+'const exportableKept=[],current=true,batch=null,includeSources=false,includeTrapAudit=true,trapAuditMode="open",includeSuiteSourceTag=false,effSuiteSourceTag="",alwaysStampRnCore=false,includeQuarterTag=false,effQuarterTag="",skipExportedBaselines=false,baselineRegCheck={duplicateCount:0,duplicateCardIds:new Set()},recordExportedBaselines=()=>{};'+exportSource+';return exportTxt;')(
     cards,filtered,tier,header,b=>{exported=b.body;},fn=>fn,class{constructor(parts){this.body=parts.join('');}});
   makeExport(notes,notes,'all',false)();
   t('export keeps clean and warned notes regardless of review filter',exported.split('\n').length===2&&exported.includes(good.text)&&exported.includes(weak.text));
@@ -3053,6 +3053,12 @@ section('v15.14 — clamps, backoff, storage');
 
   section('v24.0 Production Code-Review Hardening (Transport, Runners, NCLEX Pro Sync, FSRS-7 Parity, UI & Tooling)');
   await require('./tools/v24-0-production-hardening-tests')(S,t);
+
+  section('v25.1 Cumulative Spiral Integration (Metadata, Concept Bridges, Baseline Reuse, Anki Registry, RN Firewall & Prescription v2)');
+  await require('./tools/v25-1-spiral-integration-tests')(S,t);
+
+  section('v25.2 Production-Readiness Remediation (extractJSON, Argon/Carbon Cap, Pool Abort, JSON Audit Schema, Cloze/FSRS-7 Parity)');
+  await require('./tools/v25-2-prod-readiness-tests')(S,t);
 
   console.log('\n════════════════════════════');
   const total = pass + fail;

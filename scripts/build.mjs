@@ -9,6 +9,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
+import { buildSecurityHeaders } from '../cloudflare-app/src/worker-core.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..');
@@ -143,7 +144,7 @@ function buildPwaSw(buildHash, { stylesRel, vendorRel, appRel, workerRel }) {
   return `const CACHE = 'suite-pwa-${buildHash}';
 // Eager shell precache excludes the ~1 MB PDF.js worker (cached lazily on first PDF upload via LAZY_ASSET_SET).
 const SHELL_ASSETS = [
-  '/index.html',
+  '/',
   '/${stylesRel}',
   '/${vendorRel}',
   '/${appRel}',
@@ -156,7 +157,7 @@ const LAZY_ASSETS = [
   '/${workerRel}',
 ];
 const CACHEABLE_SET = new Set([...SHELL_ASSETS, ...LAZY_ASSETS]);
-const NETWORK_FIRST_SET = new Set(['/index.html', '/manifest.webmanifest']);
+const NETWORK_FIRST_SET = new Set(['/', '/manifest.webmanifest']);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -185,15 +186,24 @@ function offlineFallbackResponse() {
   });
 }
 
+function cleanRedirectedResponse(res) {
+  if (!res || !res.redirected) return res;
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: new Headers(res.headers),
+  });
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
-  const cachePath = (req.mode === 'navigate' || url.pathname === '/') ? '/index.html' : url.pathname;
+  const cachePath = (req.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') ? '/' : url.pathname;
   if (!CACHEABLE_SET.has(cachePath)) {
     if (url.pathname.startsWith('/assets/')) {
-      event.respondWith(caches.match(req).then((hit) => hit || fetch(req)));
+      event.respondWith(caches.match(req).then((hit) => hit || fetch(req)).catch(() => offlineFallbackResponse()));
     }
     return;
   }
@@ -203,17 +213,35 @@ self.addEventListener('fetch', (event) => {
       if (NETWORK_FIRST_SET.has(cachePath)) {
         try {
           const res = await fetch(req);
-          if (res && res.ok && res.type === 'basic') await cache.put(cacheKey, res.clone());
+          if (res && res.ok && res.type === 'basic') {
+            const cleanRes = cleanRedirectedResponse(res);
+            await cache.put(cacheKey, cleanRes.clone());
+            return cleanRes;
+          }
           return res;
         } catch {
-          return (await cache.match(cacheKey)) || offlineFallbackResponse();
+          const cached = await cache.match(cacheKey);
+          return cached ? cleanRedirectedResponse(cached) : offlineFallbackResponse();
         }
       }
       const cached = await cache.match(cacheKey);
-      if (cached) return cached;
+      if (cached) return cleanRedirectedResponse(cached);
+      // v25.1: fall back to keepPrev cache for unchanged immutable LAZY_ASSETS (e.g. pdf.worker.*.mjs) when offline after an app-only deploy.
+      if (cachePath.startsWith('/assets/')) {
+        const prevHit = await caches.match(cacheKey);
+        if (prevHit) {
+          const cleanHit = cleanRedirectedResponse(prevHit);
+          cache.put(cacheKey, cleanHit.clone()).catch(() => {});
+          return cleanHit;
+        }
+      }
       try {
         const res = await fetch(req);
-        if (res && res.ok && res.type === 'basic') await cache.put(cacheKey, res.clone());
+        if (res && res.ok && res.type === 'basic') {
+          const cleanRes = cleanRedirectedResponse(res);
+          await cache.put(cacheKey, cleanRes.clone());
+          return cleanRes;
+        }
         return res;
       } catch {
         return offlineFallbackResponse();
@@ -377,6 +405,27 @@ export async function buildSuite({ checkOnly = false } = {}) {
 
   const pwaBuildHash = shortHash(`${vendorHash}:${pdfWorkerHash}:${cssHash}:${appHash}:${shortHash(pwaIndexHtml)}`);
   const pwaSwJs = buildPwaSw(pwaBuildHash, { stylesRel, vendorRel, appRel, workerRel });
+  const secHdrLines = Object.entries(buildSecurityHeaders()).map(([k, v]) => `  ${k}: ${v}`);
+  const pwaHeadersFile = [
+    '/*',
+    ...secHdrLines,
+    '',
+    '/',
+    '  Cache-Control: no-cache',
+    '',
+    '/index.html',
+    '  Cache-Control: no-cache',
+    '',
+    '/sw.js',
+    '  Cache-Control: no-cache',
+    '',
+    '/manifest.webmanifest',
+    '  Cache-Control: no-cache',
+    '',
+    '/assets/*',
+    '  Cache-Control: public, max-age=31536000, immutable',
+    '',
+  ].join('\n');
 
   const outputs = {
     standalonePath: path.join(REPO_ROOT, STANDALONE_HTML_NAME),
@@ -393,6 +442,7 @@ export async function buildSuite({ checkOnly = false } = {}) {
       [workerRel, pdfWorkerBytes],
       ['index.html', pwaIndexHtml],
       ['sw.js', pwaSwJs],
+      ['_headers', pwaHeadersFile],
       ['manifest.webmanifest', MANIFEST_JSON],
       ['icons/icon.svg', SUITE_ICON_SVG],
       ['icons/icon-180.png', SUITE_ICON_180_PNG],
@@ -417,6 +467,17 @@ export async function buildSuite({ checkOnly = false } = {}) {
       const ok = Buffer.isBuffer(expected) ? expected.equals(actual) : actual === expected;
       if (!ok) {
         throw new Error(`Built PWA file cloudflare-app/public/${rel} is out of date with src/. Run \`node scripts/build.mjs\`.`);
+      }
+    }
+    const expectedAssets = new Set(
+      [...outputs.pwaFiles.keys()]
+        .filter(rel => rel.startsWith('assets/'))
+        .map(rel => path.basename(rel))
+    );
+    if (fs.existsSync(PWA_ASSETS)) {
+      const unexpected = fs.readdirSync(PWA_ASSETS).filter(name => !expectedAssets.has(name));
+      if (unexpected.length) {
+        throw new Error(`Stale file(s) in cloudflare-app/public/assets/: ${unexpected.join(', ')}. Run \`node scripts/build.mjs\`.`);
       }
     }
     return outputs;

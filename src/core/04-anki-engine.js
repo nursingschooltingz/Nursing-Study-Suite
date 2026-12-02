@@ -959,12 +959,23 @@ function ankiStampLayerTags(cards,snapshot){
     return {...c,tags:[String(c.tags||'').trim(),...added].filter(Boolean).join(' ')};
   });
 }
-function ankiFilterFactView(view,conditionQuery='',scopeMode='all'){
+function ankiFilterFactView(view,conditionQuery='',scopeMode='all',targetFactIds=null){
   const q=String(conditionQuery||'').trim().toLowerCase(),mode=String(scopeMode||'all');
-  if(!q&&mode==='all')return view;
-  const conditions=((view&&view.conditions)||[]).map(c=>{
-    if(q&&!String(c.name||'').toLowerCase().includes(q)&&!String(c.concept||'').toLowerCase().includes(q)&&!(c.relatedConcepts||[]).some(r=>String(r||'').toLowerCase().includes(q))&&!(c.aliases||[]).some(a=>String(a||'').toLowerCase().includes(q)))return null;
+  const targetSet=Array.isArray(targetFactIds)&&targetFactIds.length?new Set(targetFactIds.map(x=>String(x||'').trim().toLowerCase()).filter(Boolean)):null;
+  if(!q&&mode==='all'&&!targetSet)return view;
+  const matchesTerm=(c,term)=>String(c.name||'').toLowerCase().includes(term)||String(c.concept||'').toLowerCase().includes(term)||(c.relatedConcepts||[]).some(r=>String(r||'').toLowerCase().includes(term))||(c.aliases||[]).some(a=>String(a||'').toLowerCase().includes(term));
+  const splitTerms=q?q.split(/[;,\n]+/).map(s=>s.trim()).filter(Boolean):[];
+  const rawConds=(view&&view.conditions)||[];
+  // v25.1: preserve exact single-query matching (e.g. "Diversity, Equity, and Inclusion") while supporting comma/semicolon-separated multi-condition queries from Weak-Tag Prescription v2 and retaining targeted leech fact IDs.
+  const useMulti=splitTerms.length>1&&!rawConds.some(c=>c&&matchesTerm(c,q));
+  const conditions=rawConds.map(c=>{
+    const condMatches=!q||(useMulti?splitTerms.some(term=>matchesTerm(c,term)):matchesTerm(c,q));
+    const hasTargetFact=Boolean(targetSet&&(c.facts||[]).some(f=>f&&f.id&&targetSet.has(String(f.id).trim().toLowerCase())));
+    if(!condMatches&&!hasTargetFact)return null;
     const facts=(c.facts||[]).filter(f=>{
+      const isTargeted=Boolean(targetSet&&f&&f.id&&targetSet.has(String(f.id).trim().toLowerCase()));
+      if(isTargeted)return mode==='bridge-only'?f.clinicalLayer==='bridge':f.clinicalLayer!=='bridge';
+      if(!condMatches)return false;
       if(mode==='rn-only')return f.clinicalLayer!=='bridge';
       if(mode==='bridge-only')return f.clinicalLayer==='bridge';
       if(mode==='core')return c.entryRole==='concept'||f.conceptScope==='shared'||f.conceptScope==='differentiator'||((f.latteBucket==='Patho'||f.latteBucket==='BriefPatho')&&Boolean(c.concept));
@@ -1341,6 +1352,46 @@ function ankiDefaultSuiteSourceTag(kb){
   const parts=[compact(meta&&meta.course),compact(meta&&meta.exam)].filter(Boolean);
   return ankiSanitizeSourceTag(parts.join('_'));
 }
+// v25.1: deterministic opt-in hierarchical Quarter tag (Quarter::<YYYYQN>::Concept::<ConceptSlug>::Ex::<ExemplarSlug>)
+// composed strictly at export without mutating card.tags or altering unchecked legacy .txt exports.
+function ankiSanitizeQuarterTag(raw){
+  const s=String(raw||'').trim().replace(/^Quarter::/i,'').toUpperCase();
+  if(!s)return'';
+  const m=s.match(/^(\d{4})[-_\s]?Q([1-4])$/);
+  if(m)return m[1]+'Q'+m[2];
+  return s.replace(/[^A-Za-z0-9]+/g,'').slice(0,16);
+}
+function _ankiTagSegmentSlug(raw){
+  return String(raw||'').trim().replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'').slice(0,48);
+}
+function ankiBuildQuarterExportTag(card,batch,current,rawQuarter){
+  const qTok=ankiSanitizeQuarterTag(rawQuarter);
+  if(!qTok)return'';
+  const tokens=String(card&&card.tags||'').match(/\S+/g)||[];
+  let conceptSlug='',exemplarSlug='';
+  for(const tok of tokens){
+    let m;
+    if(!conceptSlug&&(m=tok.match(/^Concept::([^:\s]+)/i)))conceptSlug=_ankiTagSegmentSlug(m[1]);
+    else if(!exemplarSlug&&(m=tok.match(/^Condition::([^:\s]+)/i)))exemplarSlug=_ankiTagSegmentSlug(m[1]);
+  }
+  const snap=current&&batch&&batch.snapshot&&batch.snapshot.byId?batch.snapshot.byId:null;
+  if(snap&&(!conceptSlug||!exemplarSlug)){
+    for(const fid of (Array.isArray(card&&card.factIds)?card.factIds:[])){
+      const rec=Object.prototype.hasOwnProperty.call(snap,fid)?snap[fid]:null;
+      if(!rec)continue;
+      const recConcept=rec.entryRole==='concept'?rec.condition:rec.concept;
+      if(!conceptSlug&&recConcept)conceptSlug=_ankiTagSegmentSlug(recConcept);
+      if(!exemplarSlug&&rec.condition&&rec.entryRole!=='concept')exemplarSlug=_ankiTagSegmentSlug(rec.condition);
+    }
+  }
+  const isOverview=tokens.some(t=>/^Scope::Overview$/i.test(t));
+  if(conceptSlug&&exemplarSlug&&!isOverview&&conceptSlug.toLowerCase()!==exemplarSlug.toLowerCase()){
+    return `Quarter::${qTok}::Concept::${conceptSlug}::Ex::${exemplarSlug}`;
+  }
+  if(conceptSlug)return `Quarter::${qTok}::Concept::${conceptSlug}`;
+  if(exemplarSlug)return `Quarter::${qTok}::Ex::${exemplarSlug}`;
+  return `Quarter::${qTok}`;
+}
 function ankiComposeExportTags(card,batch,current,exportTags){
   const raw=String(card&&card.tags||'');
   if(!exportTags||typeof exportTags!=='object')return raw;
@@ -1349,6 +1400,10 @@ function ankiComposeExportTags(card,batch,current,exportTags){
   if(exportTags.sourceTag){
     const clean=ankiSanitizeSourceTag(exportTags.sourceTag);
     if(clean)add('Source::Suite::'+clean);
+  }
+  if(exportTags.quarterTag){
+    const qt=ankiBuildQuarterExportTag(card,batch,current,exportTags.quarterTag);
+    if(qt)add(qt);
   }
   if(exportTags.alwaysRnCore){
     const hasLayer=lower.has('layer::rncore')||lower.has('layer::npbridge');
@@ -1363,8 +1418,103 @@ function ankiComposeExportTags(card,batch,current,exportTags){
   }
   return added.length?[raw.trim(),...added].filter(Boolean).join(' '):raw;
 }
+// v25.1: cross-quarter baseline cloze content hash & registry persisted additively inside latte_gen_fact_ledger_v1.ankiRegistry.
+function ankiIsBaselineNote(card,batch,current){
+  if(!card||typeof card!=='object')return false;
+  if(/(?:^|\s)Scope::Overview(?:\s|$)/i.test(String(card.tags||'')))return true;
+  const snap=current&&batch&&batch.snapshot&&batch.snapshot.byId?batch.snapshot.byId:null;
+  if(!snap||!Array.isArray(card.factIds)||!card.factIds.length)return false;
+  return card.factIds.some(id=>{
+    const f=Object.prototype.hasOwnProperty.call(snap,id)?snap[id]:null;
+    return Boolean(f&&(f.conceptScope==='shared'||f.entryRole==='concept'));
+  });
+}
+function ankiNoteContentHash(card,batch,current){
+  const normCloze=String(card&&card.text||'').replace(/\{\{c\d+::/gi,'{{c::').replace(/\s+/g,' ').trim().toLowerCase();
+  const tokens=String(card&&card.tags||'').match(/\S+/g)||[];
+  let concept='',scopeRole='';
+  for(const tok of tokens){
+    let m;
+    if(!concept&&(m=tok.match(/^Concept::([^:\s]+)/i)))concept=m[1].toLowerCase();
+    else if(!scopeRole&&(m=tok.match(/^Scope::([^:\s]+)/i)))scopeRole=m[1].toLowerCase();
+  }
+  const snap=current&&batch&&batch.snapshot&&batch.snapshot.byId?batch.snapshot.byId:null;
+  if(snap&&Array.isArray(card&&card.factIds)){
+    for(const fid of card.factIds){
+      const rec=Object.prototype.hasOwnProperty.call(snap,fid)?snap[fid]:null;
+      if(!rec)continue;
+      const recConcept=rec.entryRole==='concept'?rec.condition:rec.concept;
+      if(!concept&&recConcept)concept=String(recConcept).trim().toLowerCase().replace(/[^a-z0-9]+/g,'_');
+      if(!scopeRole&&(rec.conceptScope==='shared'||rec.entryRole==='concept'))scopeRole='overview';
+    }
+  }
+  const canonical=normCloze+'|'+concept+'|'+(scopeRole||'overview');
+  // Dual-seed FNV-1a 64-bit deterministic digest (zero async crypto overhead, collision-resistant across decks).
+  let h1=2166136261,h2=0x811c9dc5^0x9e3779b9;
+  for(let i=0;i<canonical.length;i++){
+    const ch=canonical.charCodeAt(i);
+    h1^=ch;h1=Math.imul(h1,16777619);
+    h2^=(ch+i*31)&0xffff;h2=Math.imul(h2,2246822519);
+  }
+  return 'ank_'+(h1>>>0).toString(16).padStart(8,'0')+(h2>>>0).toString(16).padStart(8,'0');
+}
+function _ankiReadRegistry(storage){
+  if(typeof genLedgerLoadAnkiRegistry==='function')return genLedgerLoadAnkiRegistry(storage);
+  try{
+    const st=storage||(typeof localStorage!=='undefined'?localStorage:null);
+    if(!st||typeof st.getItem!=='function')return Object.create(null);
+    const raw=st.getItem('latte_gen_fact_ledger_v1');
+    if(!raw)return Object.create(null);
+    const parsed=JSON.parse(raw);
+    const reg=parsed&&parsed.ankiRegistry&&typeof parsed.ankiRegistry==='object'?parsed.ankiRegistry:{};
+    const out=Object.create(null);
+    for(const [k,v] of Object.entries(reg)){
+      if(!k||k==='__proto__'||k==='constructor'||k==='prototype'||!v||typeof v!=='object')continue;
+      out[k]=v;
+    }
+    return out;
+  }catch{return Object.create(null);}
+}
+function ankiCheckBaselineRegistry(cards,batch,current,{kbKey='',storage=null}={}){
+  const reg=_ankiReadRegistry(storage);
+  const matchesByCardId=new Map();
+  const duplicateCardIds=new Set();
+  const activeKbKey=String(kbKey||'').trim();
+  for(const c of (Array.isArray(cards)?cards:[])){
+    if(!c||!ankiIsBaselineNote(c,batch,current))continue;
+    const hash=ankiNoteContentHash(c,batch,current);
+    const hit=Object.prototype.hasOwnProperty.call(reg,hash)?reg[hash]:null;
+    if(hit&&(!activeKbKey||!hit.kbKey||hit.kbKey!==activeKbKey)){
+      const cid=c.id||hash;
+      matchesByCardId.set(cid,{hash,...hit});
+      duplicateCardIds.add(cid);
+    }
+  }
+  return{duplicateCount:duplicateCardIds.size,duplicateCardIds,matchesByCardId,registrySize:Object.keys(reg).length};
+}
+function ankiRecordBaselineRegistry(cards,batch,current,{quarter='',kbKey='',storage=null}={}){
+  const list=Array.isArray(cards)?cards:[];
+  const entries=[];
+  const qNorm=typeof kbNormalizeQuarter==='function'?kbNormalizeQuarter(quarter):String(quarter||'').trim();
+  const nowIso=new Date().toISOString();
+  for(const c of list){
+    if(!c||!ankiIsBaselineNote(c,batch,current))continue;
+    const hash=ankiNoteContentHash(c,batch,current);
+    const mConcept=String(c.tags||'').match(/\bConcept::([^:\s]+)/i);
+    const concept=mConcept?mConcept[1].replace(/_/g,' '):'';
+    entries.push({hash,quarter:qNorm,kbKey:String(kbKey||'').trim(),concept,exportedAt:nowIso});
+  }
+  if(!entries.length)return{recorded:0};
+  if(typeof genLedgerRecordAnkiRegistry==='function'){
+    return genLedgerRecordAnkiRegistry(entries,storage);
+  }
+  return{recorded:0};
+}
 function ankiExportText(cards,batch,current,tier,html,references,trapAudit=false,exportTags=null){
-  const kept=ankiSelection(cards,current,tier).kept;if(!kept.length)return '';
+  const skipIds=exportTags&&exportTags.skipCardIds&&typeof exportTags.skipCardIds.has==='function'?exportTags.skipCardIds:null;
+  const rawKept=ankiSelection(cards,current,tier).kept;
+  const kept=skipIds?rawKept.filter(c=>!skipIds.has(c.id||ankiNoteContentHash(c,batch,current))):rawKept;
+  if(!kept.length)return '';
   const escape=s=>String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   // v16.9: lint rejects pipes and newlines in a field but not quotes. A field holding a quote
   // lost it on import, and an unmatched leading quote swallowed the following notes into one
@@ -1395,7 +1545,9 @@ function ankiExportText(cards,batch,current,tier,html,references,trapAudit=false
 }
 // v24.0: structured raw JSON export for Anki cloze notes preserving factIds, sourcePointers, tags, and optional 4-Pillar Trap Audit.
 function ankiExportJson(cards,batch,current,tier,references=false,trapAudit=false,exportTags=null){
-  const kept=ankiSelection(cards,current,tier).kept;
+  const skipIds=exportTags&&exportTags.skipCardIds&&typeof exportTags.skipCardIds.has==='function'?exportTags.skipCardIds:null;
+  const rawKept=ankiSelection(cards,current,tier).kept;
+  const kept=skipIds?rawKept.filter(c=>!skipIds.has(c.id||ankiNoteContentHash(c,batch,current))):rawKept;
   if(!kept.length)return '';
   const notes=kept.map((c,i)=>{
     const tagsStr=exportTags&&typeof ankiComposeExportTags==='function'?ankiComposeExportTags(c,batch,current,exportTags):String(c.tags||'');

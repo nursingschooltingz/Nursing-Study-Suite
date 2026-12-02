@@ -3,11 +3,11 @@
 // - Prompts cleanly with hidden input (never echoes or commits passphrases).
 // - Enforces >= 16-character passphrase, domain-separated PBKDF2-SHA256(600k), AES-256-GCM + AAD.
 // - First-time setup: sets AUTH_TOKEN_HASH via `wrangler secret put` and initializes salts on /api/admin/init-salts.
-// - Rotation (--rotate): fail-closed pre-fetch of all live KBs/ledger/settings into a local 0600 rollback
-//   snapshot (.vault_build/) BEFORE mutating Cloudflare, then re-encrypts & verifies every blob!
+// - Rotation (--rotate): fail-closed pre-fetch of all live KBs/ledger/settings into an encrypted 0600 rollback
+//   snapshot in a private 0700 OS temp directory BEFORE mutating Cloudflare, then re-encrypts & verifies every blob!
 //
 // Usage:
-//   node scripts/set_passphrase.mjs [--worker-url https://nursing-study-suite.<your-subdomain>.workers.dev] [--rotate]
+//   node scripts/set_passphrase.mjs [--worker-url https://nursing-study-suite.<your-subdomain>.workers.dev] [--rotate] [--restore-from <path>] [--keep-backup]
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
-const ROLLBACK_DIR = path.join(os.tmpdir(), 'nursing-study-suite-rollback');
+const ROLLBACK_PREFIX = path.join(os.tmpdir(), 'nursing-study-suite-rollback-');
 
 export const SUITE_AUTH_PREFIX = 'suite-auth-v2:';
 export const SUITE_ENC_PREFIX = 'suite-enc-v2:';
@@ -103,14 +103,16 @@ function promptHidden(question) {
 }
 
 function runWrangler(args, stdinText = null) {
-  const isWin = process.platform === 'win32';
-  const cmd = isWin ? 'cmd.exe' : 'npx';
-  const fullArgs = isWin ? ['/d', '/c', 'npx', 'wrangler', ...args] : ['wrangler', ...args];
-  const res = spawnSync(cmd, fullArgs, {
+  const wranglerCli = path.join(APP_DIR, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+  if (!fs.existsSync(wranglerCli)) {
+    throw new Error(`Pinned local Wrangler CLI not found at ${wranglerCli}. Run \`npm ci\` inside cloudflare-app/ first.`);
+  }
+  const res = spawnSync(process.execPath, [wranglerCli, ...args], {
     cwd: APP_DIR,
     input: stdinText !== null ? stdinText : undefined,
     encoding: 'utf8',
     stdio: stdinText !== null ? ['pipe', 'inherit', 'inherit'] : 'inherit',
+    shell: false,
   });
   if (res.error) throw res.error;
   if (res.status !== 0) throw new Error(`wrangler ${args.join(' ')} exited with status ${res.status}`);
@@ -135,18 +137,44 @@ export function decryptRollbackSnapshot(rawText, passphrase) {
   throw new Error('Unrecognized rollback snapshot format.');
 }
 
-async function postWithSecretPropagationRetry(url, init, maxAttempts = 6, initialDelayMs = 5000) {
-  // Wait briefly before first probe so edge secret propagation does not burn the operator IP's DO auth_failures rate limit.
-  if (initialDelayMs > 0) await new Promise(r => setTimeout(r, initialDelayMs));
+function _parseRetryAfterMs(res, fallbackMs = 3000) {
+  try {
+    const raw = res && res.headers && typeof res.headers.get === 'function' ? String(res.headers.get('Retry-After') || '').trim() : '';
+    if (!raw) return fallbackMs;
+    if (/^\d+$/.test(raw)) return Math.max(1000, Math.min(120_000, Number(raw) * 1000));
+    const when = Date.parse(raw);
+    if (Number.isFinite(when)) return Math.max(1000, Math.min(120_000, when - Date.now()));
+  } catch {}
+  return fallbackMs;
+}
+
+export async function fetchWithPropagationRetry(url, init, { maxAttempts = 8, initialDelayMs = 0, retryDelayMs = 3000, fetchImpl = fetch, sleepImpl = (ms) => new Promise(r => setTimeout(r, ms)) } = {}) {
+  // Wait briefly before first probe when secret just rotated so edge propagation does not burn the operator IP's DO auth_failures rate limit.
+  if (initialDelayMs > 0) await sleepImpl(initialDelayMs);
   let lastRes = null;
+  let lastErr = null;
   for (let i = 0; i < maxAttempts; i++) {
-    const res = await fetch(url, init);
-    lastRes = res;
-    if (res.ok) return res;
-    if (res.status !== 401 && res.status !== 503) return res;
-    await new Promise(r => setTimeout(r, 3000));
+    try {
+      const res = await fetchImpl(url, init);
+      lastRes = res;
+      lastErr = null;
+      if (res.ok) return res;
+      const retryable = res.status === 401 || res.status === 429 || (res.status >= 500 && res.status <= 599);
+      if (!retryable || i === maxAttempts - 1) return res;
+      const waitMs = res.status === 429 ? _parseRetryAfterMs(res, Math.max(retryDelayMs, 5000)) : retryDelayMs;
+      await sleepImpl(waitMs);
+    } catch (err) {
+      lastErr = err;
+      if (i === maxAttempts - 1) throw err;
+      await sleepImpl(retryDelayMs);
+    }
   }
+  if (lastErr) throw lastErr;
   return lastRes;
+}
+
+async function postWithSecretPropagationRetry(url, init, maxAttempts = 8, initialDelayMs = 5000) {
+  return fetchWithPropagationRetry(url, init, { maxAttempts, initialDelayMs, retryDelayMs: 3000 });
 }
 
 async function prefetchAllBlobs(workerUrl, oldPass, meta) {
@@ -200,7 +228,18 @@ async function main() {
   if (!metaRes.ok) throw new Error(`Could not reach ${workerUrl}/api/meta (HTTP ${metaRes.status}). Deploy the Worker first.`);
   const meta = await metaRes.json();
 
+  if (!restoreFrom && meta.initialized && !rotate) {
+    throw new Error('This Study Suite vault is ALREADY initialized. Re-run with `--rotate` to safely rotate your passphrase without losing synced KBs.');
+  }
+
+  // Prompt & confirm NEW passphrase first so any rollback snapshot is encrypted under the fresh passphrase (never a compromised old passphrase).
+  const pass1 = await promptHidden('Choose NEW Study Suite passphrase (>= 16 chars, separate from NCLEX Pro): ');
+  if (pass1.length < 16) throw new Error('Passphrase must be at least 16 characters.');
+  const pass2 = await promptHidden('Confirm NEW Study Suite passphrase: ');
+  if (pass1 !== pass2) throw new Error('Passphrases did not match.');
+
   let snapshot = null;
+  let rollbackDir = null;
   let backupFile = null;
   if (restoreFrom) {
     if (!fs.existsSync(restoreFrom)) throw new Error(`Rollback snapshot not found: ${restoreFrom}`);
@@ -208,22 +247,15 @@ async function main() {
     snapshot = decryptRollbackSnapshot(fs.readFileSync(restoreFrom, 'utf8'), snapPass);
     console.log(`✓ Decrypted rollback snapshot (${(snapshot.kbs || []).length} KB(s)).`);
   } else if (meta.initialized) {
-    if (!rotate) {
-      throw new Error('This Study Suite vault is ALREADY initialized. Re-run with `--rotate` to safely rotate your passphrase without losing synced KBs.');
-    }
     const oldPass = await promptHidden('Enter CURRENT Study Suite passphrase: ');
     console.log('\nFetching & decrypting existing cloud KBs, Ledger, and Settings...');
     snapshot = await prefetchAllBlobs(workerUrl, oldPass, meta);
-    fs.mkdirSync(ROLLBACK_DIR, { recursive: true, mode: 0o700 });
-    backupFile = path.join(ROLLBACK_DIR, `suite-rollback-${Date.now()}.enc.json`);
-    fs.writeFileSync(backupFile, encryptRollbackSnapshot(snapshot, oldPass), { encoding: 'utf8', mode: 0o600 });
-    console.log(`✓ Encrypted rollback snapshot saved outside repo to ${backupFile} (${snapshot.kbs.length} KB(s)).`);
+    rollbackDir = fs.mkdtempSync(ROLLBACK_PREFIX);
+    try { fs.chmodSync(rollbackDir, 0o700); } catch {}
+    backupFile = path.join(rollbackDir, `suite-rollback-${Date.now()}.enc.json`);
+    fs.writeFileSync(backupFile, encryptRollbackSnapshot(snapshot, pass1), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    console.log(`✓ Encrypted rollback snapshot saved outside repo to ${backupFile} (${snapshot.kbs.length} KB(s), encrypted under NEW passphrase).`);
   }
-
-  const pass1 = await promptHidden('Choose NEW Study Suite passphrase (>= 16 chars, separate from NCLEX Pro): ');
-  if (pass1.length < 16) throw new Error('Passphrase must be at least 16 characters.');
-  const pass2 = await promptHidden('Confirm NEW Study Suite passphrase: ');
-  if (pass1 !== pass2) throw new Error('Passphrases did not match.');
 
   const authSalt = crypto.randomBytes(32);
   const encSalt = crypto.randomBytes(32);
@@ -250,43 +282,47 @@ async function main() {
   if (snapshot) {
     console.log('Re-encrypting and uploading KBs, Ledger, and Settings under new passphrase...');
     const headers = { 'Content-Type': 'application/json', 'X-Vault-Token': newKeys.authTokenB64 };
+    const getHeaders = { 'X-Vault-Token': newKeys.authTokenB64 };
     for (const item of (snapshot.kbs || [])) {
       const payload = encryptSuiteBlobV2(item.kb, newKeys.encKey, `kb:${item.id}`);
-      const labelEnc = item.label ? encryptSuiteBlobV2(item.label, newKeys.encKey, `kb_label:${item.id}`) : null;
-      const r = await fetch(`${workerUrl}/api/kb/${encodeURIComponent(item.id)}`, {
+      const labelEnc = item.label !== null && item.label !== undefined ? encryptSuiteBlobV2(item.label, newKeys.encKey, `kb_label:${item.id}`) : null;
+      const r = await fetchWithPropagationRetry(`${workerUrl}/api/kb/${encodeURIComponent(item.id)}`, {
         method: 'PUT', headers, body: JSON.stringify({ payload, labelEnc, forceReset: true, encVer: 2 }),
       });
-      if (!r.ok) throw new Error(`Failed re-uploading KB ${item.id} (HTTP ${r.status})`);
-      const vRes = await fetch(`${workerUrl}/api/kb/${encodeURIComponent(item.id)}`, { headers: { 'X-Vault-Token': newKeys.authTokenB64 }, cache: 'no-store' });
-      if (!vRes.ok) throw new Error(`Failed verifying KB ${item.id} (HTTP ${vRes.status})`);
+      if (!r || !r.ok) throw new Error(`Failed re-uploading KB ${item.id} (HTTP ${r ? r.status : 'no response'})${backupFile ? ` — encrypted rollback preserved at ${backupFile}` : ''}`);
+      const vRes = await fetchWithPropagationRetry(`${workerUrl}/api/kb/${encodeURIComponent(item.id)}`, { headers: getHeaders, cache: 'no-store' });
+      if (!vRes || !vRes.ok) throw new Error(`Failed verifying KB ${item.id} (HTTP ${vRes ? vRes.status : 'no response'})`);
       const v = await vRes.json();
       decryptSuiteBlobV2(v.payload, newKeys.encKey, `kb:${item.id}`);
+      if (labelEnc) {
+        if (!v.labelEnc) throw new Error(`Verified KB ${item.id} is missing labelEnc`);
+        decryptSuiteBlobV2(v.labelEnc, newKeys.encKey, `kb_label:${item.id}`);
+      }
     }
     for (const [slot, ep, blobKey] of [['ledger', '/api/ledger', 'ledger:v1'], ['settings', '/api/settings', 'settings:v1']]) {
       if (!snapshot[slot]) continue;
-      const r = await fetch(`${workerUrl}${ep}`, {
+      const r = await fetchWithPropagationRetry(`${workerUrl}${ep}`, {
         method: 'PUT', headers, body: JSON.stringify({ payload: encryptSuiteBlobV2(snapshot[slot], newKeys.encKey, blobKey), forceReset: true, encVer: 2 }),
       });
-      if (!r.ok) throw new Error(`Failed re-uploading ${slot} (HTTP ${r.status})`);
-      const vRes = await fetch(`${workerUrl}${ep}`, { headers: { 'X-Vault-Token': newKeys.authTokenB64 }, cache: 'no-store' });
-      if (!vRes.ok) throw new Error(`Failed verifying ${slot} (HTTP ${vRes.status})`);
+      if (!r || !r.ok) throw new Error(`Failed re-uploading ${slot} (HTTP ${r ? r.status : 'no response'})${backupFile ? ` — encrypted rollback preserved at ${backupFile}` : ''}`);
+      const vRes = await fetchWithPropagationRetry(`${workerUrl}${ep}`, { headers: getHeaders, cache: 'no-store' });
+      if (!vRes || !vRes.ok) throw new Error(`Failed verifying ${slot} (HTTP ${vRes ? vRes.status : 'no response'})`);
       const v = await vRes.json();
       decryptSuiteBlobV2(v.payload, newKeys.encKey, blobKey);
     }
   }
 
   let verified = false;
-  for (let i = 0; i < 6; i++) {
-    const verifyMeta = await (await fetch(`${workerUrl}/api/meta`, { cache: 'no-store' })).json().catch(() => ({}));
-    const verifyCfg = await fetch(`${workerUrl}/api/config`, { headers: { 'X-Vault-Token': newKeys.authTokenB64 }, cache: 'no-store' });
-    if (verifyMeta.initialized && verifyCfg.ok) { verified = true; break; }
-    await new Promise(r => setTimeout(r, 2000));
-  }
+  const verifyMetaRes = await fetchWithPropagationRetry(`${workerUrl}/api/meta`, { cache: 'no-store' }, { maxAttempts: 6, retryDelayMs: 2000 });
+  const verifyMeta = verifyMetaRes && verifyMetaRes.ok ? await verifyMetaRes.json().catch(() => ({})) : {};
+  const verifyCfg = await fetchWithPropagationRetry(`${workerUrl}/api/config`, { headers: { 'X-Vault-Token': newKeys.authTokenB64 }, cache: 'no-store' }, { maxAttempts: 6, retryDelayMs: 2000 });
+  if (verifyMeta.initialized && verifyCfg && verifyCfg.ok) verified = true;
   if (!verified) {
     throw new Error(`Post-setup verification failed after waiting for edge propagation.${backupFile ? ` Encrypted rollback preserved at ${backupFile}.` : ''}`);
   }
   if (backupFile && !keepBackup) {
     try { fs.unlinkSync(backupFile); console.log('✓ Cleaned up temporary encrypted rollback snapshot.'); } catch {}
+    if (rollbackDir) { try { fs.rmdirSync(rollbackDir); } catch {} }
   }
 
   console.log(`\n✅ Study Suite Encrypted Vault is READY at ${workerUrl}`);

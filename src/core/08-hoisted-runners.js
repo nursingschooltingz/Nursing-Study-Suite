@@ -1,6 +1,6 @@
 // ── v21.10 (Phase 5 M1): Hoisted pure non-JSX orchestrators & presentational helpers ──
 async function kbImportJsonWithEnv(env,file){
-  const {kbConfirmReplace,replacementSlot,setBusy,K,setCourse,setExam,setSelected,setKbConcepts,setKbConceptAuto,setKbExamTraps,setError,setWarnings,abortRef}=env;
+  const {kbConfirmReplace,replacementSlot,setBusy,K,setCourse,setExam,setKbQuarter,setKbAcuityTier,setKbExamBlock,setSelected,setKbConcepts,setKbConceptAuto,setKbExamTraps,setError,setWarnings,abortRef}=env;
   const importJSON=async file=>{
     if(!kbConfirmReplace('Importing this file'))return;
     // v19.0: do not bind abortRef to importJSON so removing an unrelated source file chip in Step 01 cannot abort an active JSON import.
@@ -14,6 +14,9 @@ async function kbImportJsonWithEnv(env,file){
       const {kb,dropped,warnings:provenanceWarnings=[],entityReport}=kbNormalizeImported(parsed);
       K.setKnowledgeBase(kb);
       setCourse(kb.metadata.course||'');setExam(kb.metadata.exam||'');setSelected(kb.conditions[0]?.id||null);
+      if(typeof setKbQuarter==='function')setKbQuarter(kb.metadata.quarter||'');
+      if(typeof setKbAcuityTier==='function')setKbAcuityTier(kb.metadata.acuityTier||'');
+      if(typeof setKbExamBlock==='function')setKbExamBlock(kb.metadata.examBlock||'');
       if(typeof setKbConcepts==='function')setKbConcepts(Array.isArray(kb.metadata.concepts)?kb.metadata.concepts.join(', '):'');
       if(typeof setKbConceptAuto==='function')setKbConceptAuto(Boolean(kb.metadata.conceptAuto));
       if(typeof setKbExamTraps==='function'&&kb.metadata.examTraps!=null)setKbExamTraps(Boolean(kb.metadata.examTraps));
@@ -38,7 +41,7 @@ const _KB_FACT_SCHEMA_PROPS={text:{type:'string'},latteBucket:{type:'string'},su
 const KB_EXTRACTION_JSON_SCHEMA={type:'object',required:['conditions'],properties:{source:{type:'object',properties:{filename:{type:'string'}}},conditions:{type:'array',items:{type:'object',required:['name','facts'],properties:{name:{type:'string'},aliases:{type:'array',items:{type:'string'}},entryRole:{type:['string','null']},concept:{type:['string','null']},relatedConcepts:{type:'array',items:{type:'string'}},contrastPartners:{type:'array',items:{type:'string'}},facts:{type:'array',items:{type:'object',required:['text','latteBucket','tier'],properties:_KB_FACT_SCHEMA_PROPS}}}}},medications:{type:'array',items:{type:'object'}},diagnostics:{type:'array',items:{type:'object'}},scoringTools:{type:'array',items:{type:'object'}},formulas:{type:'array',items:{type:'object'}},contradictions:{type:'array',items:{type:'object'}}}};
 const KB_VERIFY_JSON_SCHEMA={type:'object',required:['missed'],properties:{missed:{type:'array',items:{type:'object',required:['conditionName','text','latteBucket','tier','sourceQuote'],properties:{conditionName:{type:'string'},entryRole:{type:['string','null']},concept:{type:['string','null']},contrastPartners:{type:'array',items:{type:'string'}},..._KB_FACT_SCHEMA_PROPS}}}}};
 async function kbBuildWithEnv(env){
-  const {cfg,files,currentFiles,kbConfirmReplace,replacementSlot,setBusy,setError,setWarnings,setProg,setDiag,setLogs,setSelected,addLog,abortRef,kbConcepts,kbConceptAuto,kbExamTraps,kbPlateBridge,kbCapBridgeTier,kbKeepSafetyT1,defaultSourceRoles,sourceRoles,sourcePageRanges,kbOutcomes,kbPoints,kbExtra,focusMode,cardGate,chunkChars,overlapUnits,probeComposition,laneCount,verifyPass,course,exam,ownBuildKbRef,K}=env;
+  const {cfg,files,currentFiles,kbConfirmReplace,replacementSlot,setBusy,setError,setWarnings,setProg,setDiag,setLogs,setSelected,addLog,abortRef,kbConcepts,kbConceptAuto,kbExamTraps,kbPlateBridge,kbCapBridgeTier,kbKeepSafetyT1,defaultSourceRoles,sourceRoles,sourcePageRanges,kbOutcomes,kbPoints,kbExtra,focusMode,cardGate,chunkChars,overlapUnits,probeComposition,laneCount,verifyPass,course,exam,kbQuarter,kbAcuityTier,kbExamBlock,ownBuildKbRef,K}=env;
   const build=async()=>{
     if(!cfg.apiKey||!files.length||currentFiles.current!==files)return;
     if(!kbConfirmReplace('Building from the loaded files'))return;
@@ -62,6 +65,9 @@ async function kbBuildWithEnv(env){
     const _plateBridge=typeof kbPlateBridge==='boolean'?kbPlateBridge:false;
     const _capBridgeTier=typeof kbCapBridgeTier==='boolean'?kbCapBridgeTier:true;
     const _keepSafetyT1=typeof kbKeepSafetyT1==='boolean'?kbKeepSafetyT1:true;
+    const _quarter=typeof kbQuarter==='string'?kbQuarter:'';
+    const _acuityTier=typeof kbAcuityTier==='string'?kbAcuityTier:'';
+    const _examBlock=typeof kbExamBlock==='string'?kbExamBlock:'';
     const _normRoles=r=>typeof kbNormalizeSourceRoles==='function'?kbNormalizeSourceRoles(r):(Array.isArray(r)?(r.length?r:['rn']):[r||'rn']);
     const _defaultRoles=typeof defaultSourceRoles!=='undefined'?_normRoles(defaultSourceRoles):['rn'];
     const _sourceRoles=typeof sourceRoles==='object'&&sourceRoles?sourceRoles:{};
@@ -375,7 +381,7 @@ async function kbBuildWithEnv(env){
       for(const entry of finished.sort((a,b)=>kbCompareOrder(a.order,b.order))){parts.push(...entry.parts);stats.push(entry.stat);}
       // v16.7: publish diagnostics even when every chunk failed; a failed build never replaces the KB.
       // v19.0: persist atomic numberedPoints alongside the KB so Point IDs never shift and auditKbFacts can run.
-      const kb=parts.length?mergeLatteParts(parts,course,exam,kbPoints,{concepts:_concepts,conceptAuto:_conceptAuto,capBridgeTier:_capBridgeTier}):null;
+      const kb=parts.length?mergeLatteParts(parts,course,exam,kbPoints,{concepts:_concepts,conceptAuto:_conceptAuto,capBridgeTier:_capBridgeTier,quarter:_quarter,acuityTier:_acuityTier,examBlock:_examBlock}):null;
       // v17.15 (review H11): facts the restore check would reject are left out and named, so the saved copy reloads.
       if(kb&&kb.dropped&&kb.dropped.length){
         const sample=kb.dropped.slice(0,5).map(d=>d.condition+': '+d.reason+' — "'+d.text+'"').join('; ');
@@ -521,16 +527,17 @@ async function ankiRunSourceAuditWithEnv(env){
   return runSourceAudit();
 }
 async function ankiRunWithEnv(env){
-  const {cfg,log,K,ankiConditionFilter,ankiScopeMode,cancelSourceAudit,setBusy,setProg,setLogs,setInterruptedRun,activeRun,setAbortCtl,model,toolLevel,outcomes,points,focusContext,currentKB,buildFocusBlock,setLiveKB,setSourceAudit,setInspectNote,setShowUncovered,setNotePage,setEditBlocked,setBatch,setCards,setLedger}=env;
+  const {cfg,log,K,ankiConditionFilter,ankiScopeMode,rxTargetFactIds=null,cancelSourceAudit,setBusy,setProg,setLogs,setInterruptedRun,activeRun,setAbortCtl,model,toolLevel,outcomes,points,focusContext,currentKB,buildFocusBlock,setLiveKB,setSourceAudit,setInspectNote,setShowUncovered,setNotePage,setEditBlocked,setBatch,setCards,setLedger}=env;
   const run=async()=>{
     if(!cfg.apiKey){log('Enter API key first.','err');return;}
     if(!(K.knowledgeBase.conditions||[]).length){log('Build the P-LATE Knowledge Base first.','err');return;}
     // v17.4: the guard counted conditions, not facts, so a Knowledge Base whose conditions carry no facts cleared
     // the current deck and sent a header-only packet to the model. Nothing is cleared or sent now.
     if(!kbUsableFactCount(kbFactView(K.knowledgeBase))){log('The Knowledge Base has no facts to convert; the current cards were kept and nothing was sent to the model. Build or import a Knowledge Base with facts first.','err');return;}
-    // v19.2: optional Anki concept/condition and scope pre-filter; refuse cleanly before clearing or aborting when empty.
-    const hasAnkiScope=Boolean(ankiConditionFilter.trim()||ankiScopeMode!=='all');
-    const scopedView=hasAnkiScope?ankiFilterFactView(kbFactView(K.knowledgeBase,{boxTableFirst:true}),ankiConditionFilter,ankiScopeMode):null;
+    // v19.2 + v25.1: optional Anki concept/condition, scope, and leech-fact pre-filter; refuse cleanly before clearing or aborting when empty.
+    const hasRxTargets=Array.isArray(rxTargetFactIds)&&rxTargetFactIds.length>0;
+    const hasAnkiScope=Boolean(ankiConditionFilter.trim()||ankiScopeMode!=='all'||hasRxTargets);
+    const scopedView=hasAnkiScope?ankiFilterFactView(kbFactView(K.knowledgeBase,{boxTableFirst:true}),ankiConditionFilter,ankiScopeMode,hasRxTargets?rxTargetFactIds:null):null;
     if(hasAnkiScope&&!kbUsableFactCount(scopedView)){log('The current Anki concept/scope filter matched no facts; the current cards were kept and nothing was sent to the model. Clear the filter or widen the scope.','err');return;}
     // v17.15 (review M17): the deck, its edits, Keep choices, review decisions and source-check report were cleared here,
     // before anything was generated, so a failed or cancelled run (429, bad key, network) left the tool empty. They now
@@ -732,13 +739,14 @@ async function nclexRunInlineWithEnv(env,file,existingQ,signal,track){
     let doneCount=0,poolErr=null,halted=false;
     const outcomes=new Array(chunks.length).fill(null);
     try{
-      await itemRunPool(chunks,2,async(chunk,i)=>{
+      await itemRunPool(chunks,2,async(chunk,i,poolSig)=>{
+        const laneSig=poolSig||signal;
         if(halted)return;
-        if(signal.aborted){halted=true;throw new DOMException('Aborted','AbortError');}
+        if(laneSig.aborted){halted=true;throw new DOMException('Aborted','AbortError');}
         addLog(`  Chunk ${i+1}/${chunks.length}...`);
         try{
           track.attempted++;
-          const result=await nclexCallGemini(NCLEX_INLINE_PROMPT+chunk,signal);
+          const result=await nclexCallGemini(NCLEX_INLINE_PROMPT+chunk,laneSig);
           // v18.0 (review L23): JSON that is not an array (an object, a string, a number) was counted as a successful
           // request that found no questions, so the run could still report Complete. It is a failed chunk now.
           if(!Array.isArray(result))throw new Error('Model returned JSON that is not a list of questions (chunk skipped)');
@@ -1214,13 +1222,13 @@ async function caseRunSingleWithEnv(env){
           owned_log('Auditing '+eligible.length+' MCQ item(s) against 11 stop criteria · '+aModel+' [Thinking: '+aLevel+']'+(naCount?' · '+naCount+' item(s) N/A (rubric is MCQ-only)':''),'warn');
           let done=0,quotaFails=0,results=[];
           try{
-          results=await itemRunPool(eligible,AUDIT_POOL_WIDTH,async(it)=>{
+          results=await itemRunPool(eligible,AUDIT_POOL_WIDTH,async(it,_idx,poolSig)=>{
             const payload=caseAuditPayload(parsed,it.stageNumber,it.q);
             let verdict;
             try{
               const _audPrompt=itemBuildAuditPrompt(payload);
               const _audSplit=typeof itemSplitAuditPrompt==='function'?itemSplitAuditPrompt(_audPrompt):{systemInstruction:undefined,userPrompt:_audPrompt};
-              const out=await ownedCallGemini(cfg.apiKey,aModel,[{text:_audSplit.userPrompt}],{thinkingLevel:aLevel,signal:ctl.signal,retries:AUDIT_RETRIES,stream:true,...(_audSplit.systemInstruction?{systemInstruction:_audSplit.systemInstruction}:{})});
+              const out=await ownedCallGemini(cfg.apiKey,aModel,[{text:_audSplit.userPrompt}],{thinkingLevel:aLevel,signal:poolSig||ctl.signal,retries:AUDIT_RETRIES,stream:true,generationConfig:{maxOutputTokens:16384,responseMimeType:'application/json',...(typeof ITEM_AUDIT_JSON_SCHEMA==='object'?{responseJsonSchema:ITEM_AUDIT_JSON_SCHEMA}:{})},...(_audSplit.systemInstruction?{systemInstruction:_audSplit.systemInstruction}:{})});
               verdict=itemParseAuditVerdict(out);
             }catch(e){
               if(e.name==='AbortError')throw e;
@@ -1266,14 +1274,14 @@ async function caseRunSingleWithEnv(env){
             let repaired=0,repairQuotaFails=0;
             // v21.10 (Phase 4): quota circuit breaker in the repair pool stops burning doomed calls after 2 quota failures, matching the audit pool.
             try{
-            await itemRunPool(repairable,AUDIT_POOL_WIDTH,async(r)=>{
+            await itemRunPool(repairable,AUDIT_POOL_WIDTH,async(r,_idx,poolSig)=>{
               try{
                 const visible=caseAuditPayload(parsed,r.stageNumber,r.q);
                 // v24.0: enable SSE streaming keep-alives on Case Study repair (matching NCLEX repair) and drop unused stageNumber prop.
                 const out=await ownedCallGemini(cfg.apiKey,model,[{text:caseBuildRepairPrompt({
                   conditionName:runCond.name,facts:runFacts,
                   q:r.q,criterion:r.criterion,visibleContext:visible})}],
-                  {thinkingLevel:level,signal:ctl.signal,retries:1,stream:true,generationConfig:{responseMimeType:'application/json',...(typeof CASE_REPAIR_JSON_SCHEMA==='object'?{responseJsonSchema:CASE_REPAIR_JSON_SCHEMA}:{})}});
+                  {thinkingLevel:level,signal:poolSig||ctl.signal,retries:1,stream:true,generationConfig:{responseMimeType:'application/json',...(typeof CASE_REPAIR_JSON_SCHEMA==='object'?{responseJsonSchema:CASE_REPAIR_JSON_SCHEMA}:{})}});
                 let fixed=extractJSON(out);
                 if(!fixed||!fixed.stem||!Array.isArray(fixed.options))throw new Error('repair returned no usable item');
                 // v15.14: rebuild rather than mutate. `parsed` is the SAME object already

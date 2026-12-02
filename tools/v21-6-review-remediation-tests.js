@@ -165,10 +165,10 @@ module.exports = async function runV216ReviewRemediationTests(S, t) {
     const resp1 = await tr.geminiRequest('AIzaSyTestKey1234567890123456', 'gemini-4-hydrogen', callerBody, { retries: 0, stream: true });
     const resp2 = await tr.geminiRequest('AIzaSyTestKey1234567890123456', 'gemini-4-hydrogen', callerBody, { retries: 0, stream: true });
 
-    // Verify 900s initial arm -> 180s SSE inter-frame arm on streaming response
+    // Verify 900s initial arm -> 180s SSE inter-frame arm for short-task cap (<=65536), and >=900s for long-decode cap (>65536)
     const armedTimeouts = [];
-    const trIdle = makeTransport({
-      setTimeoutImpl: (fn, ms) => { armedTimeouts.push(ms); return 0; },
+    const makeSseTransport = (bucket) => makeTransport({
+      setTimeoutImpl: (fn, ms) => { bucket.push(ms); return 0; },
       fetchImpl: async () => {
         const chunk = new TextEncoder().encode('data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"stream-ok"}]}}]}\n\n');
         let readCount = 0;
@@ -186,12 +186,19 @@ module.exports = async function runV216ReviewRemediationTests(S, t) {
         };
       }
     });
+    const trIdle = makeSseTransport(armedTimeouts);
     const sseOut = await trIdle.geminiRequest('key-12345678', 'gemini-4-hydrogen', {
       contents: [{ parts: [{ text: 'sse' }] }],
+      generationConfig: { maxOutputTokens: 32768, thinkingConfig: { thinkingLevel: 'low' } }
+    }, { stream: true, timeoutMs: 900000 });
+    const longDecodeTimeouts = [];
+    const trLongIdle = makeSseTransport(longDecodeTimeouts);
+    const sseLongOut = await trLongIdle.geminiRequest('key-12345678', 'gemini-4-hydrogen', {
+      contents: [{ parts: [{ text: 'sse-long' }] }],
       generationConfig: { thinkingConfig: { thinkingLevel: 'low' } }
     }, { stream: true, timeoutMs: 900000 });
 
-    t('v21.6 + v22.6 (ISSUE-02, ISSUE-07, ISSUE-08 — transport privacy, safety, & SSE routing): defaults store:false without mutating caller, auto-falls back on HTTP 400 rejecting store, drops deprecated CIVIC_INTEGRITY (4 active BLOCK_NONE categories), routes application/json under stream:true, and tightens SSE inter-frame timeout to 180s',
+    t('v21.6 + v22.6 + v25.1 (ISSUE-02, ISSUE-07, ISSUE-08 — transport privacy, safety, & SSE routing): defaults store:false without mutating caller, auto-falls back on HTTP 400 rejecting store, drops deprecated CIVIC_INTEGRITY (4 active BLOCK_NONE categories), routes application/json under stream:true, tightens SSE idle timeout to 180s for <=65536 caps and preserves 900s for >65536 long-decode caps',
       tr.SAFETY_SETTINGS.length === 4 &&
       !tr.SAFETY_SETTINGS.some(s => s.category === 'HARM_CATEGORY_CIVIC_INTEGRITY') &&
       MEASUREMENT_SAFETY_SETTINGS.length === 4 &&
@@ -204,8 +211,11 @@ module.exports = async function runV216ReviewRemediationTests(S, t) {
       resp1 === '{"ok":true}' &&
       resp2 === '{"ok":true}' &&
       sseOut === 'stream-ok' &&
+      sseLongOut === 'stream-ok' &&
       armedTimeouts[0] === 900000 &&
       armedTimeouts.includes(180000) &&
+      longDecodeTimeouts[0] === 900000 &&
+      longDecodeTimeouts.every(ms => ms >= 900000) &&
       S.includes('store: false'));
 
     // Also test extractJSON upgrades on the live extracted function

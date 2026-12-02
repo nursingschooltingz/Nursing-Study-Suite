@@ -420,14 +420,12 @@ function App(){
   },[]);
 
   const syncCanonicalLedger=useCallback(async()=>{
-    const localObj=typeof _genLedgerReadStore==='function'?_genLedgerReadStore():{schemaVersion:1,byKb:Object.create(null)};
+    const localObj=typeof _genLedgerReadStore==='function'?_genLedgerReadStore():{schemaVersion:1,byKb:Object.create(null),ankiRegistry:Object.create(null)};
     const lRes=await SuiteVaultClient.syncLedger(localObj);
-    if(lRes&&lRes.ledger&&typeof localStorage!=='undefined'){
-      const byKb=lRes.ledger.byKb&&typeof lRes.ledger.byKb==='object'?lRes.ledger.byKb:{};
-      const key=typeof GEN_LEDGER_STORAGE_KEY==='string'?GEN_LEDGER_STORAGE_KEY:'latte_gen_fact_ledger_v1';
-      if(Object.keys(byKb).length)localStorage.setItem(key,JSON.stringify({schemaVersion:1,byKb}));
-      else localStorage.removeItem(key);
-      if(typeof _genLedgerNotify==='function')_genLedgerNotify('',null);
+    // v25.1: delegate persistence to _genLedgerWriteStore so cross-quarter ankiRegistry survives cloud hydration/sync even when byKb is empty.
+    if(lRes&&lRes.ledger){
+      if(typeof _genLedgerWriteStore==='function')_genLedgerWriteStore(lRes.ledger,'',undefined,null);
+      else if(typeof _genLedgerNotify==='function')_genLedgerNotify('',null);
     }
   },[]);
 
@@ -437,8 +435,11 @@ function App(){
     try{
       const origin=SuiteVaultClient.getNclexProOrigin();
       if(origin&&!nclexProUrlRef.current)setNclexProUrl(origin);
-      try{await SuiteVaultClient.syncSettings(false);rehydrateSettingsFromStorage();}catch{}
-      try{await syncCanonicalLedger();}catch{}
+      const partialWarnings=[];
+      try{await SuiteVaultClient.syncSettings(false);rehydrateSettingsFromStorage();}
+      catch(e){if(e&&e.status===401)throw e;partialWarnings.push('Settings: '+(e&&e.message?e.message:String(e)));}
+      try{await syncCanonicalLedger();}
+      catch(e){if(e&&e.status===401)throw e;partialWarnings.push('Ledger: '+(e&&e.message?e.message:String(e)));}
       const list=await SuiteVaultClient.listKbs();
       setCloudKbs(list);
       // Auto-load the latest synced KB if the local workspace is currently empty
@@ -450,12 +451,27 @@ function App(){
           if(clean&&clean.conditions&&clean.conditions.length)setKnowledgeBase(clean);
         }
       }
-      setCloudNote('synced');
+      if(partialWarnings.length){
+        setVaultError('Partial cloud sync warning — '+partialWarnings.join(' · '));
+        setCloudNote('error');
+      }else{
+        setCloudNote('synced');
+      }
     }catch(err){
+      if(err&&err.status===401)setVaultStatus('locked');
       setVaultError(err&&err.message?err.message:String(err));
       setCloudNote('error');
     }finally{setCloudBusy(false);}
   },[isHostedVault,setNclexProUrl,setKnowledgeBase,rehydrateSettingsFromStorage,syncCanonicalLedger]);
+
+  useEffect(()=>{
+    if(!isHostedVault||typeof SuiteVaultClient==='undefined'||typeof SuiteVaultClient.onAuthExpired!=='function')return;
+    return SuiteVaultClient.onAuthExpired(err=>{
+      setVaultStatus('locked');
+      setVaultError(err&&err.message?err.message:'Vault session expired. Unlock again.');
+      setCloudNote('error');
+    });
+  },[isHostedVault]);
 
   const checkVaultSession=useCallback(async()=>{
     if(!isHostedVault)return;
@@ -491,15 +507,22 @@ function App(){
     setCloudBusy(true);setVaultError('');setCloudConflict(null);setCloudNote('syncing');
     try{
       await SuiteVaultClient.syncSettings(true);
-      try{await syncCanonicalLedger();}catch{}
+      let ledgerErr=null;
+      try{await syncCanonicalLedger();}catch(e){if(e&&e.status===401)throw e;ledgerErr=e;}
       const curKb=currentKnowledge.current;
       if(curKb&&Array.isArray(curKb.conditions)&&curKb.conditions.length){
         await SuiteVaultClient.pushKb(curKb);
       }
       const list=await SuiteVaultClient.listKbs();
       setCloudKbs(list);
-      setCloudNote('synced');
+      if(ledgerErr){
+        setVaultError('KB & settings synced, but generation ledger sync failed: '+(ledgerErr.message||String(ledgerErr)));
+        setCloudNote('error');
+      }else{
+        setCloudNote('synced');
+      }
     }catch(err){
+      if(err&&err.status===401)setVaultStatus('locked');
       if(err&&err.conflict){
         setCloudConflict({kbId:err.kbId,currentRev:err.currentRev,remoteKb:err.remoteKb||null});
         setShowCloudModal(true);
@@ -579,6 +602,13 @@ function App(){
     // v24.0: bypass saveQueue (previously setKnowledgeBase(EMPTY_LATTE_KB) enqueued kbDeletePersisted on deleted IDB, tripping KBConflict and permanently wedging blocked=true), reset saveQueue cleanly, and purge all App-level study/handoff state.
     await SuiteVaultClient.lockVault();
     setApiKey('');setNclexProPass('');setNclexProUrlState('');
+    setHydrogenModel(MODEL_SETTINGS_DEFAULTS.hydrogenModel);
+    setNeonModel(MODEL_SETTINGS_DEFAULTS.neonModel);
+    setThinkingMode(MODEL_SETTINGS_DEFAULTS.thinkingMode);
+    setHydrogenLevel(MODEL_SETTINGS_DEFAULTS.hydrogenLevel);
+    setNeonLevel(MODEL_SETTINGS_DEFAULTS.neonLevel);
+    setAutoProfile(true);
+    setProfiles({...TOOL_PROFILE_DEFAULTS});
     ++kbMutation.current;
     currentKnowledge.current=EMPTY_LATTE_KB;
     publishKnowledgeBase(EMPTY_LATTE_KB);

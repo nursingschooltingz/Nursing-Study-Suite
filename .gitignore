@@ -80,7 +80,6 @@ apikey*.txt
 
 # ── Tooling ───────────────────────────────────────────────────────────
 node_modules/
-package-lock.json
 npm-debug.log*
 .wrangler/
 .dev.vars
@@ -103,6 +102,8 @@ $RECYCLE.BIN/
 # Handy convention: put anything you want kept off GitHub in /local/
 local/
 scratch/
+.claude/
+.codex-tmp*/
 *.local.*
 run-node-*.md
 # Proton Drive can fork an in-progress app edit under this suffix. The shared resolver still
